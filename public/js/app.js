@@ -527,7 +527,16 @@ $('btn-clear').onclick = () => {
   send({ t: 'clear' });
 };
 host.on('time', renderControls);
-host.on('meta', () => { renderControls(); renderTitle(); });
+host.on('meta', () => { renderControls(); renderTitle(); updateStageAspect(); });
+host.on('loading', (v) => { if (v) document.documentElement.style.removeProperty('--stage-ar'); });
+
+// Окно плеера по форме видео: 4:3 (мультфильмы, старые сериалы) — выше, без чёрных полос по бокам
+function updateStageAspect() {
+  const w = videoEl.videoWidth, h = videoEl.videoHeight;
+  if (host.kind !== 'html' || !w || !h) return;
+  const ar = Math.min(Math.max(w / h, 1), 2.4);
+  document.documentElement.style.setProperty('--stage-ar', String(ar));
+}
 
 function renderSpinner() {
   const show = !!room?.state?.source && !playerError &&
@@ -861,7 +870,16 @@ function scrollChat(force) {
     $('btn-new-msgs').hidden = true;
   }
 }
-chatBox.addEventListener('scroll', () => { if (nearBottom()) $('btn-new-msgs').hidden = true; });
+chatBox.addEventListener('scroll', () => {
+  stickBottom = nearBottom();
+  if (stickBottom) $('btn-new-msgs').hidden = true;
+});
+// Чат, прижатый к низу, остаётся прижатым, когда его сжимает клавиатура (Android сжимает окно,
+// и без этого последние сообщения уезжали под клавиатуру — приходилось закрывать её и листать).
+let stickBottom = true;
+if ('ResizeObserver' in window) {
+  new ResizeObserver(() => { if (stickBottom) chatBox.scrollTop = chatBox.scrollHeight; }).observe(chatBox);
+}
 $('btn-new-msgs').onclick = () => scrollChat(true);
 
 function renderAllMessages() {
@@ -1136,7 +1154,12 @@ $('btn-emoji').onclick = () => {
   panel.hidden = !panel.hidden;
   if (!panel.hidden) { reactPop.hidden = true; $('msg-input').blur(); scrollChat(); }
 };
-$('msg-input').addEventListener('focus', () => { panel.hidden = true; setTimeout(() => scrollChat(), 300); });
+// открыли клавиатуру — как в Rave, сразу показываем последние сообщения
+$('msg-input').addEventListener('focus', () => {
+  panel.hidden = true;
+  stickBottom = true;
+  for (const ms of [60, 300, 600]) setTimeout(() => { if (stickBottom) scrollChat(true); }, ms);
+});
 // Клавиатура открыта — нижний отступ под полоску «домой» не нужен (она под клавиатурой)
 $('msg-input').addEventListener('focus', () => document.body.classList.add('kb'));
 $('msg-input').addEventListener('blur', () => document.body.classList.remove('kb'));
