@@ -42,6 +42,8 @@ const TG_FILE = path.join(DATA_DIR, 'tg.json');
 const SIDESTORE_CACHE_FILE = path.join(DATA_DIR, 'sidestore-cache.json');
 const PUBLIC_URL = (process.env.PUBLIC_URL || 'https://vmeste.20tps.bond').replace(/\/+$/, '');
 const TG_TOKEN = process.env.TELEGRAM_BOT_TOKEN || '';
+const TGAPI_DIR = path.resolve(process.env.TGAPI_DIR || path.join(DATA_DIR, 'tgapi'));
+const TGAPI_TMP_DIR = path.resolve(process.env.TGAPI_TMP_DIR || path.join(DATA_DIR, 'tgapi-tmp'));
 const TG_API_BASE = (process.env.TELEGRAM_API_BASE || 'https://api.telegram.org').replace(/\/+$/, '');
 const GITHUB_REPO = process.env.GITHUB_REPO || 'Dalkco11/vmeste';
 const GITHUB_API_BASE = (process.env.GITHUB_API_BASE || 'https://api.github.com').replace(/\/+$/, '');
@@ -257,7 +259,6 @@ function notify(room, clientIds, payload) {
         });
       } catch (e) { warn('push error:', e.message); }
     }
-    for (const chatId of tgLinks[cid] || []) tgNotify(chatId, room.code, payload);
   }
 }
 
@@ -320,7 +321,7 @@ const sameHash = (a, b) => crypto.timingSafeEqual(Buffer.from(a, 'hex'), Buffer.
 // clientId публичен (виден в members/msg). Уже засвеченный id без привязки занять нельзя —
 // иначе чужой участник мог бы привязать его первым; владелец получит bad_device и новый id.
 function seenClientId(clientId) {
-  if (pushSubs[clientId] || tgLinks[clientId]) return true;
+  if (pushSubs[clientId]) return true;
   for (const room of rooms.values()) {
     if (room.known.some((k) => k.clientId === clientId)) return true;
     if (room.messages.some((m) => m.clientId === clientId)) return true;
@@ -355,27 +356,26 @@ function deviceOk(clientId, key) {
   return !!d && sameHash(d.h, hashKey(key));
 }
 
-// ---------------------------------------------------------------- telegram
-const MAX_CHATS_PER_CLIENT = 3;
+// ---------------------------------------------------------------- telegram (приём видео в комнату)
 const TG_GAP_MS = 1100;
+const TG_MAX_MB = 2000;
+const TG_VIDEO_EXT = new Set(['mp4', 'mkv', 'mov', 'avi', 'webm', 'm4v', 'ts', '3gp']);
 const tgSaved = readJsonFile(TG_FILE) || {};
 let tgOffset = Number.isInteger(tgSaved.offset) ? tgSaved.offset : 0;
-/** clientId -> [chatId] */
-const tgLinks = {};
-for (const [cid, list] of Object.entries(tgSaved.links || {})) {
-  const l = (Array.isArray(list) ? list : []).filter((x) => Number.isSafeInteger(x)).slice(0, MAX_CHATS_PER_CLIENT);
-  if (l.length) tgLinks[cid] = l;
+/** chatId -> {room, name}; старые `links` (уведомления) игнорируются */
+const tgChats = new Map();
+for (const [id, c] of Object.entries(tgSaved.chats || {})) {
+  if (Number.isSafeInteger(Number(id)) && c && typeof c.room === 'string') tgChats.set(Number(id), { room: c.room, name: cleanStr(c.name, 40, 'Кто-то') });
 }
-const tgSaver = makeSaver(TG_FILE, () => ({ version: 1, offset: tgOffset, links: tgLinks }));
+const tgSaver = makeSaver(TG_FILE, () => ({ version: 2, offset: tgOffset, chats: Object.fromEntries(tgChats) }));
 let tgBot = null; // username
-const tgTokens = new Map(); // token -> {clientId, exp}
+const tgTokens = new Map(); // token -> {room, name, exp}
 const tgAbort = new AbortController();
 const sleep = (ms) => new Promise((r) => {
   const onAbort = () => { clearTimeout(t); r(); };
   const t = setTimeout(() => { tgAbort.signal.removeEventListener('abort', onAbort); r(); }, ms);
   tgAbort.signal.addEventListener('abort', onAbort, { once: true });
 });
-const esc = (t) => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
 async function tgCall(method, body, timeoutMs = 20000) {
   const r = await fetch(`${TG_API_BASE}/bot${TG_TOKEN}/${method}`, {
@@ -390,86 +390,233 @@ async function tgCall(method, body, timeoutMs = 20000) {
 }
 
 function tgUnlinkChat(chatId) {
-  let changed = false;
-  for (const cid of Object.keys(tgLinks)) {
-    const next = tgLinks[cid].filter((x) => x !== chatId);
-    if (next.length !== tgLinks[cid].length) {
-      changed = true;
-      if (next.length) tgLinks[cid] = next; else delete tgLinks[cid];
-    }
-  }
-  if (changed) tgSaver.schedule();
-  return changed;
-}
-function tgLinkChat(clientId, chatId) {
-  tgUnlinkChat(chatId);
-  const l = tgLinks[clientId] || [];
-  l.push(chatId);
-  tgLinks[clientId] = l.slice(-MAX_CHATS_PER_CLIENT);
-  tgSaver.schedule();
+  if (tgChats.delete(chatId)) tgSaver.schedule();
 }
 
-// очередь на чат: сообщения не чаще раза в TG_GAP_MS
+// очередь на чат: сообщения не чаще раза в TG_GAP_MS. Возвращает Promise<message_id|null>
 const tgQueues = new Map(); // chatId -> {q, running}
 function tgSend(chatId, payload) {
-  let st = tgQueues.get(chatId);
-  if (!st) { st = { q: [], running: false }; tgQueues.set(chatId, st); }
-  st.q.push({ chat_id: chatId, disable_web_page_preview: true, ...payload });
-  if (st.q.length > 20) st.q.shift();
-  if (!st.running) tgDrain(chatId, st);
+  return new Promise((resolve) => {
+    let st = tgQueues.get(chatId);
+    if (!st) { st = { q: [], running: false }; tgQueues.set(chatId, st); }
+    st.q.push({ payload: { chat_id: chatId, disable_web_page_preview: true, ...payload }, resolve });
+    if (st.q.length > 20) st.q.shift().resolve(null);
+    if (!st.running) tgDrain(chatId, st);
+  });
 }
 async function tgDrain(chatId, st) {
   st.running = true;
   try {
     while (st.q.length && !tgAbort.signal.aborted) {
-      await tgSendOne(chatId, st.q.shift());
+      const it = st.q.shift();
+      it.resolve(await tgSendOne(chatId, it.payload));
       await sleep(TG_GAP_MS);
     }
-  } finally { st.running = false; if (!st.q.length) tgQueues.delete(chatId); }
+  } finally {
+    st.running = false;
+    for (const it of st.q.splice(0)) it.resolve(null);
+    tgQueues.delete(chatId);
+  }
 }
 async function tgSendOne(chatId, payload) {
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const r = await tgCall('sendMessage', payload);
-      if (r.ok) return;
+      if (r.ok) return r.result?.message_id ?? null;
       if (r.error_code === 429 && attempt === 0) { await sleep(Math.min(Math.max(Number(r.parameters?.retry_after) || 1, 1), 60) * 1000); continue; }
-      if (r.error_code === 403) { tgUnlinkChat(chatId); log('telegram: chat blocked, unlinked'); return; }
+      if (r.error_code === 403) { tgUnlinkChat(chatId); log('telegram: chat blocked, unlinked'); return null; }
       warn(`telegram sendMessage failed (${r.error_code || '?'})`);
+      return null;
+    } catch (e) { warn('telegram send error:', e.message); return null; }
+  }
+  return null;
+}
+async function tgEdit(chatId, messageId, text) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const r = await tgCall('editMessageText', { chat_id: chatId, message_id: messageId, text });
+      if (r.ok || /not modified/i.test(r.description || '')) return;
+      if (r.error_code === 429 && attempt === 0) { await sleep(Math.min(Math.max(Number(r.parameters?.retry_after) || 1, 1), 60) * 1000); continue; }
+      warn(`telegram editMessageText failed (${r.error_code || '?'})`);
       return;
-    } catch (e) { warn('telegram send error:', e.message); return; }
+    } catch (e) { warn('telegram edit error:', e.message); return; }
   }
 }
-function tgNotify(chatId, roomCode, { title, body }) {
-  tgSend(chatId, {
-    text: `<b>${esc(String(title).slice(0, 100))}</b>\n${esc(String(body).slice(0, 1000))}`,
-    parse_mode: 'HTML',
-    reply_markup: { inline_keyboard: [[{ text: 'Открыть', url: `${PUBLIC_URL}/open/r/${roomCode}` }]] },
-  });
+/** Статус-сообщение: обычные обновления не чаще раза в 3 с, финальные (force) — всегда, по порядку. */
+function tgStatus(chatId, text) {
+  let msgId = null, last = text, lastAt = Date.now(), chain = Promise.resolve();
+  const idP = tgSend(chatId, { text }).then((id) => { msgId = id; });
+  return {
+    update(t, force = false) {
+      if (t === last || (!force && Date.now() - lastAt < 3000)) return;
+      last = t; lastAt = Date.now();
+      chain = chain.then(async () => { await idP; if (msgId) await tgEdit(chatId, msgId, t); });
+    },
+  };
+}
+/** Следим за записью загрузки и отражаем её в статус-сообщении. */
+function tgWatch(entry, status) {
+  const t0 = Date.now();
+  const iv = setInterval(() => {
+    if (tgAbort.signal.aborted || Date.now() - t0 > 6 * H) return clearInterval(iv);
+    const pct = Math.round((entry.progress || 0) * 100);
+    if (entry.status === 'ready') { clearInterval(iv); status.update('✅ Готово! Уже включил у вас в комнате.', true); }
+    else if (entry.status === 'error') { clearInterval(iv); status.update(`❌ ${entry.error || 'Не удалось загрузить видео'}`, true); }
+    else if (entry.status === 'processing') status.update(`⚙️ Обрабатываю… ${pct}%`);
+    else status.update(`⏬ Скачиваю «${entry.title}»… ${pct}%`);
+  }, 1000);
+  iv.unref?.();
 }
 
-const TG_HELP = 'Это бот уведомлений «Вместе». Чтобы подключить его, открой приложение «Вместе», нажми «Уведомления в Telegram» и перейди по выданной ссылке. /stop — отключить уведомления.';
+async function dirBytes(dirs) {
+  let total = 0;
+  const walk = async (d) => {
+    let ents;
+    try { ents = await fsp.readdir(d, { withFileTypes: true }); } catch { return; }
+    for (const e of ents) {
+      const p = path.join(d, e.name);
+      if (e.isDirectory()) await walk(p);
+      else if (e.isFile()) { try { total += (await fsp.stat(p)).size; } catch {} }
+    }
+  };
+  for (const d of dirs) await walk(d);
+  return total;
+}
+
+// скачивание файлов из Telegram — по одному
+const tgFileQ = [];
+let tgFileBusy = false;
+async function tgPump() {
+  if (tgFileBusy) return;
+  tgFileBusy = true;
+  try {
+    while (tgFileQ.length && !tgAbort.signal.aborted) {
+      const job = tgFileQ.shift();
+      await tgRunFile(job).catch((e) => { warn('telegram job crashed:', e.message); job.status.update('❌ Не удалось скачать видео', true); });
+    }
+  } finally { tgFileBusy = false; }
+}
+
+async function tgRunFile(job) {
+  const { status } = job;
+  const fail = (m) => status.update(`❌ ${m}`, true);
+  const room = rooms.get(job.room);
+  if (!room) return fail('Комната больше не существует');
+  const size = job.size || 0;
+  await cleanup(size + pendingBytes()).catch((e) => warn('cleanup failed:', e.message));
+  const used = (await listDir(MEDIA_DIR)).reduce((s, f) => s + f.size, 0);
+  if (used + pendingBytes() + size > MEDIA_CAP) return fail('На сервере закончилось место для видео, попробуйте позже');
+  try {
+    if (!(await checkSpace(size || GB, 2))) return fail('На сервере не хватает места');
+  } catch (e) { warn('statfs failed:', e.message); }
+
+  const entry = newEntry(room, null, job.title, 'downloading', { by: { name: job.by }, via: 'telegram' });
+  const id = entry.mediaId;
+  status.update(`⏬ Скачиваю «${entry.title}»… 0%`, true);
+  tgWatch(entry, status);
+  log(`telegram ${id}: "${entry.title}" ${(size / 1048576).toFixed(1)} MB room=${room.code}`);
+
+  const dirs = [TGAPI_DIR, TGAPI_TMP_DIR];
+  const baseline = await dirBytes(dirs);
+  let polling = false;
+  const poll = setInterval(async () => {
+    if (polling || !size) return;
+    polling = true;
+    try {
+      const cur = await dirBytes(dirs);
+      setUpload(room, entry, { progress: Math.min(Math.max((cur - baseline) / size, 0), 0.99) });
+    } finally { polling = false; }
+  }, 1000);
+  let filePath = '';
+  try {
+    let r;
+    try { r = await tgCall('getFile', { file_id: job.fileId }, 2 * H); } finally { clearInterval(poll); }
+    if (!r.ok) {
+      log(`telegram ${id} getFile failed: ${r.error_code} ${r.description}`);
+      return failUpload(room, entry, 'Telegram не отдал файл');
+    }
+    filePath = path.resolve(String(r.result?.file_path || '/'));
+    // переносим/удаляем только файлы из папок Bot API, что бы он ни вернул
+    const inside = dirs.some((d) => filePath.startsWith(path.resolve(d) + path.sep));
+    if (!inside || !fs.existsSync(filePath)) {
+      filePath = '';
+      return failUpload(room, entry, 'Telegram не отдал файл');
+    }
+    const part = path.join(TMP_DIR, `${id}.part`);
+    try { await moveFile(filePath, part); }
+    catch (e) { log(`telegram ${id} move failed: ${e.message}`); return failUpload(room, entry, 'Не удалось сохранить файл'); }
+    filePath = '';
+    setUpload(room, entry, { status: 'processing', progress: 0 });
+    enqueue(() => processUpload(room, entry, part, null));
+  } catch (e) {
+    log(`telegram ${id} failed: ${e.message}`);
+    failUpload(room, entry, 'Не удалось скачать видео из Telegram');
+  } finally {
+    if (filePath) fsp.rm(filePath, { force: true }).catch(() => {});
+  }
+}
+
+const TG_HELP = 'Открой комнату во «Вместе» → «Видео» → «Прислать видео в Telegram»';
+function videoOf(msg) {
+  if (msg.video) return { fileId: msg.video.file_id, size: msg.video.file_size, name: msg.video.file_name };
+  const d = msg.document;
+  if (d) {
+    const ext = path.extname(String(d.file_name || '')).slice(1).toLowerCase();
+    if (String(d.mime_type || '').startsWith('video/') || TG_VIDEO_EXT.has(ext)) return { fileId: d.file_id, size: d.file_size, name: d.file_name };
+  }
+  return null;
+}
 function tgOnMessage(msg) {
   const chatId = msg?.chat?.id;
-  if (!Number.isSafeInteger(chatId) || msg.chat.type !== 'private' || typeof msg.text !== 'string') return;
-  const m = /^\/(start|stop)(?:@\w+)?(?:\s+(\S+))?/.exec(msg.text.trim());
-  if (!m) return;
-  if (m[1] === 'stop') {
+  if (!Number.isSafeInteger(chatId) || msg.chat.type !== 'private') return;
+  const text = typeof msg.text === 'string' ? msg.text.trim() : '';
+  const cmd = /^\/(start|stop)(?:@\w+)?(?:\s+(\S+))?/.exec(text);
+  if (cmd?.[1] === 'stop') {
     tgUnlinkChat(chatId);
-    return tgSend(chatId, { text: 'Уведомления отключены. Чтобы включить снова, подключи бота в приложении «Вместе».' });
+    return void tgSend(chatId, { text: 'Отвязал. Чтобы подключить снова: ' + TG_HELP });
   }
-  const now = Date.now();
-  for (const [t, v] of tgTokens) if (v.exp < now) tgTokens.delete(t);
-  const rec = m[2] && /^[\w-]{32}$/.test(m[2]) ? tgTokens.get(m[2]) : null;
-  if (!rec) return tgSend(chatId, { text: TG_HELP });
-  tgTokens.delete(m[2]); // одноразовый
-  // не отбираем чат у другого устройства молча (чужая ссылка не должна отключить уведомления)
-  const owner = Object.keys(tgLinks).find((cid) => tgLinks[cid].includes(chatId));
-  if (owner && owner !== rec.clientId) {
-    return tgSend(chatId, { text: 'Этот чат уже получает уведомления с другого устройства. Отправь /stop и открой ссылку из приложения ещё раз.' });
+  if (cmd) {
+    const now = Date.now();
+    for (const [t, v] of tgTokens) if (v.exp < now) tgTokens.delete(t);
+    const rec = cmd[2] && /^[\w-]{32}$/.test(cmd[2]) ? tgTokens.get(cmd[2]) : null;
+    if (!rec) return void tgSend(chatId, { text: TG_HELP });
+    tgTokens.delete(cmd[2]); // одноразовый
+    if (!rooms.has(rec.room)) return void tgSend(chatId, { text: 'Эта комната уже не существует. ' + TG_HELP });
+    tgChats.set(chatId, { room: rec.room, name: rec.name });
+    tgSaver.schedule();
+    log('telegram: chat linked');
+    return void tgSend(chatId, { text: `Готово! Привязал к комнате ${rec.room}. Присылай сюда видео — файлом или обычным видео — или ссылку на видео, и оно включится у вас в комнате. /stop — отвязать.` });
   }
-  tgLinkChat(rec.clientId, chatId);
-  log('telegram: chat linked');
-  tgSend(chatId, { text: 'Готово! Уведомления из «Вместе» будут приходить сюда. /stop — отключить.' });
+  const link = tgChats.get(chatId);
+  if (!link) return void tgSend(chatId, { text: TG_HELP });
+  const room = rooms.get(link.room);
+  if (!room) { tgUnlinkChat(chatId); return void tgSend(chatId, { text: 'Эта комната уже не существует. ' + TG_HELP }); }
+  const by = cleanStr(msg.from?.first_name, 40, link.name || 'Кто-то');
+
+  const v = videoOf(msg);
+  if (v) {
+    if (Number(v.size) > TG_MAX_MB * 1048576) return void tgSend(chatId, { text: `Файл слишком большой (максимум ${TG_MAX_MB} МБ)` });
+    const cap = typeof msg.caption === 'string' ? cleanStr(msg.caption, 120) : '';
+    const title = v.name ? cleanTitle(v.name) : (cap || 'Видео из Telegram');
+    if (tgFileQ.length >= 5) return void tgSend(chatId, { text: 'Слишком много видео в очереди, пришли позже' });
+    const status = tgStatus(chatId, tgFileBusy ? 'В очереди, начну после текущего' : `⏬ Скачиваю «${title}»… 0%`);
+    tgFileQ.push({ room: room.code, fileId: v.fileId, size: Number(v.size) || 0, title, by, status });
+    tgPump();
+    return;
+  }
+  const um = /https?:\/\/[^\s<>]+/i.exec(text);
+  if (um) return void tgFetchUrl(chatId, room, um[0], by);
+  tgSend(chatId, { text: msg.document ? 'Это не видео. Пришли видеофайл или ссылку на видео.' : 'Пришли видео — файлом или обычным видео — или ссылку на видео.' });
+}
+
+async function tgFetchUrl(chatId, room, urlStr, by) {
+  let u;
+  try { u = new URL(urlStr); } catch { return void tgSend(chatId, { text: BAD_URL }); }
+  if (urlStr.length > 2048) return void tgSend(chatId, { text: BAD_URL });
+  const r = await startFetch(room, null, u, { by: { name: by }, via: 'telegram' });
+  if (r.error) return void tgSend(chatId, { text: r.status === 429 ? 'Сервер уже скачивает другое видео, пришли позже' : `❌ ${r.error}` });
+  const status = tgStatus(chatId, `⏬ Скачиваю «${r.entry.title}»… 0%`);
+  tgWatch(r.entry, status);
 }
 
 let tgStarted = false;
@@ -507,30 +654,24 @@ function tgStart() {
   tgLoop().catch((e) => warn('telegram loop crashed:', e.message));
 }
 
-async function handleTg(req, res, p, url) {
+async function handleTg(req, res, p) {
+  if (p === '/api/tg/info') return sendJson(res, 200, { enabled: !!TG_TOKEN, bot: TG_TOKEN ? tgBot : null });
+  // /api/tg/room-link
   let b;
   try { b = await readJson(req, 4096); } catch (e) { return bail(res, e.code === 'TIMEOUT' ? 408 : 400, 'bad_request'); }
-  // POST, чтобы deviceKey не попадал в адрес и логи nginx
-  if (p === '/api/tg/status') {
-    const clientId = cleanClientId(b?.clientId);
-    const ok = !!clientId && deviceOk(clientId, b?.deviceKey);
-    return sendJson(res, 200, { enabled: !!TG_TOKEN, bot: TG_TOKEN ? tgBot : null, linked: ok && !!tgLinks[clientId]?.length });
-  }
   const clientId = cleanClientId(b?.clientId);
   if (!clientId) return sendJson(res, 400, { error: 'bad_request' });
   if (!deviceOk(clientId, b.deviceKey)) return sendJson(res, 403, { error: 'bad_device' });
-  if (p === '/api/tg/unlink') {
-    for (const chatId of [...(tgLinks[clientId] || [])]) tgUnlinkChat(chatId);
-    return sendJson(res, 200, { ok: true });
-  }
-  // /api/tg/link
   if (!TG_TOKEN || !tgBot) return sendJson(res, 503, { error: 'tg_disabled' });
+  const room = rooms.get(String(b.room || '').trim().toLowerCase());
+  if (!room) return sendJson(res, 404, { error: 'room_not_found' });
   const now = Date.now();
   for (const [t, v] of tgTokens) if (v.exp < now) tgTokens.delete(t);
   if (tgTokens.size >= 1000) return sendJson(res, 429, { error: 'too_many' });
   const token = crypto.randomBytes(24).toString('base64url');
-  tgTokens.set(token, { clientId, exp: now + 15 * 60 * 1000 });
-  sendJson(res, 200, { url: `https://t.me/${tgBot}?start=${token}` });
+  const name = room.known.find((k) => k.clientId === clientId)?.name || 'Кто-то';
+  tgTokens.set(token, { room: room.code, name, exp: now + 15 * 60 * 1000 });
+  sendJson(res, 200, { url: `https://t.me/${tgBot}?start=${token}`, bot: tgBot });
 }
 
 // ---------------------------------------------------------------- /open/r/<code> (мост Telegram → приложение)
@@ -750,6 +891,13 @@ function onMessage(ws, m) {
       }
       return;
     }
+    case 'clear': {
+      // убрать видео; reason:'ended' — авто после конца, только если это всё ещё то же видео
+      if (!room.state.source || !allow(ws)) return;
+      if (m.reason === 'ended' && m.seq !== room.state.seq) return;
+      setSource(room, null, m.reason === 'ended' ? null : ctx);
+      return;
+    }
     case 'source': {
       const s = m.source;
       if (!s || typeof s !== 'object') return;
@@ -821,7 +969,7 @@ function setSource(room, source, ctx) {
   st.updatedAt = Date.now();
   st.seq++;
   touch(room);
-  if (ctx) {
+  if (ctx && source) {
     notify(room, room.known.map((k) => k.clientId).filter((c) => c !== ctx.member.clientId), {
       title: ctx.member.name, body: `включил(а) видео: ${source.title || 'видео'}`, tag: 'video-' + room.code,
     });
@@ -1000,6 +1148,7 @@ const cleanupTimer = setInterval(() => {
 function bcastUpload(room, entry) {
   const msg = { t: 'upload', mediaId: entry.mediaId, title: entry.title, status: entry.status, progress: entry.progress, by: entry.by };
   if (entry.error) msg.error = entry.error;
+  if (entry.via) msg.via = entry.via;
   broadcast(room, msg);
 }
 function setUpload(room, entry, patch) {
@@ -1065,9 +1214,9 @@ function cleanTitle(rawName) {
   return cleanStr(base.replace(/\.[^.]{1,8}$/, ''), 200, 'Видео');
 }
 
-function newEntry(room, clientId, title, status) {
+function newEntry(room, clientId, title, status, extra = {}) {
   const member = [...room.clients.values()].find((c) => c.member.clientId === clientId)?.member;
-  const entry = { mediaId: crypto.randomBytes(16).toString('hex'), title, status, progress: 0, by: { name: member?.name || 'Гость' } };
+  const entry = { mediaId: crypto.randomBytes(16).toString('hex'), title, status, progress: 0, by: { name: member?.name || 'Гость' }, ...extra };
   room.uploads.set(entry.mediaId, entry);
   touch(room);
   bcastUpload(room, entry);
@@ -1191,6 +1340,31 @@ async function urlIsPublic(u) {
   } catch { return false; }
 }
 
+// общий путь для POST /api/fetch и ссылок из Telegram; {error, status} или {entry}
+async function startFetch(room, clientId, u, extra = {}) {
+  if (ytBusy) return { status: 429, error: 'Уже идёт другое скачивание, подождите' };
+  ytBusy = true; // синхронно, до любых await
+  let handedOff = false;
+  try {
+    if (!(await urlIsPublic(u))) return { status: 400, error: BAD_URL };
+    await cleanup(GB).catch(() => {});
+    try {
+      if (!(await checkSpace(2 * GB, 2))) return { status: 413, error: 'На сервере не хватает места' };
+    } catch (e) { warn('statfs failed:', e.message); }
+
+    const entry = newEntry(room, clientId, u.hostname, 'downloading', extra);
+    const id = entry.mediaId;
+    const s = { mediaId: id, roomCode: room.code, clientId, size: 0, received: 0, busy: false, kind: 'fetch', entry, last: Date.now(), done: false, lastBcast: 0 };
+    sessions.set(id, s);
+    log(`fetch ${id}: ${u.href}`);
+    handedOff = true;
+    downloadWithYtdlp(room, s, u.href).catch((e) => warn('fetch crashed:', e.message)).finally(() => { ytBusy = false; });
+    return { entry };
+  } finally {
+    if (!handedOff) ytBusy = false;
+  }
+}
+
 async function handleFetch(req, res) {
   let b;
   try { b = await readJson(req); } catch (e) { return bail(res, e.code === 'TIMEOUT' ? 408 : 400, 'bad_request'); }
@@ -1200,27 +1374,9 @@ async function handleFetch(req, res) {
   let u;
   try { u = new URL(String(b.url || '')); } catch { return sendJson(res, 400, { error: BAD_URL }); }
   if (String(b.url).length > 2048 || !clientId) return sendJson(res, 400, { error: BAD_URL });
-  if (ytBusy) return sendJson(res, 429, { error: 'Уже идёт другое скачивание, подождите' });
-  ytBusy = true; // синхронно, до любых await
-  let handedOff = false;
-  try {
-    if (!(await urlIsPublic(u))) return sendJson(res, 400, { error: BAD_URL });
-    await cleanup(GB).catch(() => {});
-    try {
-      if (!(await checkSpace(2 * GB, 2))) return sendJson(res, 413, { error: 'На сервере не хватает места' });
-    } catch (e) { warn('statfs failed:', e.message); }
-
-    const entry = newEntry(room, clientId, u.hostname, 'downloading');
-    const id = entry.mediaId;
-    const s = { mediaId: id, roomCode: room.code, clientId, size: 0, received: 0, busy: false, kind: 'fetch', entry, last: Date.now(), done: false, lastBcast: 0 };
-    sessions.set(id, s);
-    log(`fetch ${id}: ${u.href}`);
-    handedOff = true;
-    downloadWithYtdlp(room, s, u.href).catch((e) => warn('fetch crashed:', e.message)).finally(() => { ytBusy = false; });
-    sendJson(res, 200, { mediaId: id });
-  } finally {
-    if (!handedOff) ytBusy = false;
-  }
+  const r = await startFetch(room, clientId, u);
+  if (r.error) return sendJson(res, r.status, { error: r.error });
+  sendJson(res, 200, { mediaId: r.entry.mediaId });
 }
 
 async function downloadWithYtdlp(room, s, url) {
@@ -1548,7 +1704,7 @@ const server = http.createServer(async (req, res) => {
       const v = ssVersions[0];
       return sendJson(res, 200, v ? { version: v.version, build: Number(v.buildVersion), date: v.date, notes: v.localizedDescription, downloadURL: v.downloadURL } : { version: null });
     }
-    if (req.method === 'POST' && (p === '/api/tg/status' || p === '/api/tg/link' || p === '/api/tg/unlink')) return await handleTg(req, res, p, url);
+    if ((req.method === 'GET' && p === '/api/tg/info') || (req.method === 'POST' && p === '/api/tg/room-link')) return await handleTg(req, res, p);
     return await handleStatic(req, res, p);
   } catch (e) {
     warn('http error:', e.stack || e.message);

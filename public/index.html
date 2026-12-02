@@ -89,6 +89,10 @@
         <div id="gesture-hint" class="gesture-hint">Браузер просит одно касание, чтобы включить звук</div>
       </div>
 
+      <button id="btn-clear" class="stage-clear" aria-label="Убрать видео" hidden>
+        <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+
       <div id="controls" class="controls">
         <div class="ctrl-row">
           <button id="btn-play" class="icon-btn big" aria-label="Пуск">
@@ -126,6 +130,8 @@
         <button data-emoji="🥰">🥰</button>
       </div>
     </div>
+
+    <div id="progress-strip" class="progress-strip" hidden></div>
 
     <div id="chat" class="chat">
       <ul id="messages" class="messages"></ul>
@@ -181,6 +187,10 @@
         <input id="file-input" type="file" accept="video/*,.mkv,.avi,.mov,.m4v,.webm" hidden>
         📱 Загрузить видео с телефона
       </label>
+      <div id="tg-send" class="tg-send" hidden>
+        <button id="btn-tg-send" type="button" class="btn big tg-btn">📨 Прислать видео в Telegram</button>
+        <p class="muted small">Удобно для больших файлов: Telegram догрузит видео сам, даже если свернуть его</p>
+      </div>
       <p class="muted small">Видео загрузится на сервер и будет доступно вам обоим. Не сворачивайте приложение, пока идёт загрузка. Файлы хранятся 3 дня.</p>
       <ul id="uploads" class="uploads"></ul>
     </div>

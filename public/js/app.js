@@ -374,6 +374,8 @@ function onMessage(m) {
       room.uploads.set(m.mediaId, m);
       renderUploads();
       if (m.status === 'error' && prev?.status !== 'error') toast(`${m.title}: ${m.error || 'ошибка'}`, 5000);
+      if (m.status === 'ready' && prev?.status !== 'ready' && stripShown.has(m.mediaId)) toast(`Видео «${m.title || 'видео'}» готово`, 3500);
+      if (m.status === 'ready' || m.status === 'error') stripShown.delete(m.mediaId);
       break;
     }
     case 'error':
@@ -409,6 +411,7 @@ function applyState(state, action, by) {
   else if (action === 'pause') toast(`${who}: ⏸ пауза`);
   else if (action === 'seek') toast(`${who} перемотал(а) на ${fmt(state.position)}`);
   else if (action === 'source' && JSON.stringify(state.source) !== prevKey && state.source) toast(`${who} включил(а): ${state.source.title || 'видео'}`);
+  else if (action === 'source' && !state.source && prevKey) toast(`${who} убрал(а) видео`);
 }
 
 /* ---------------- шапка и участники ---------------- */
@@ -446,6 +449,7 @@ function renderEmpty() {
   const has = !!room?.state?.source;
   const empty = $('empty');
   empty.hidden = has && !playerError;
+  $('btn-clear').hidden = !has;
   if (playerError) {
     empty.querySelector('div:nth-child(2)').textContent = playerError;
     empty.querySelector('.empty-icon').textContent = '⚠️';
@@ -459,7 +463,26 @@ function renderEmpty() {
 host.on('error', (msg) => { playerError = msg; renderEmpty(); });
 host.on('loading', (v) => { if (v) playerError = ''; renderEmpty(); renderSpinner(); });
 host.on('buffering', renderSpinner);
-host.on('state', () => { renderControls(); renderSpinner(); });
+host.on('state', () => { renderControls(); renderSpinner(); checkEnded(); });
+
+// Видео доиграло — через 5 с освобождаем комнату под следующее (если за это время ничего не поменяли)
+let endTimer = null;
+function checkEnded() {
+  const s = room?.state;
+  if (!s?.source || !s.playing || !host.ended || endTimer) return;
+  const seq = s.seq;
+  toast('Видео закончилось 🎬', 2500);
+  endTimer = setTimeout(() => {
+    endTimer = null;
+    if (room?.state?.seq === seq && room.state.source && host.ended) send({ t: 'clear', reason: 'ended', seq });
+  }, 5000);
+}
+
+$('btn-clear').onclick = () => {
+  if (!room?.state?.source) return;
+  if (!confirm('Убрать видео у обоих?')) return;
+  send({ t: 'clear' });
+};
 host.on('time', renderControls);
 host.on('meta', () => { renderControls(); renderTitle(); });
 
@@ -630,35 +653,23 @@ async function currentSubscription() {
   return reg.pushManager.getSubscription();
 }
 
-// В приложении (WKWebView) web push не работает — уведомления идут через Telegram-бота.
+// В приложении (WKWebView) и в браузерах без web push колокольчик не показываем.
 const useWebPush = !native && pushSupported;
-let tgLinked = false;
-
-async function refreshTgStatus() {
-  try {
-    const s = await api('POST', '/api/tg/status', ident());
-    tgLinked = !!(s.enabled && s.linked);
-    return s;
-  } catch {
-    tgLinked = false;
-    return null;
-  }
-}
+$('btn-bell').hidden = !useWebPush;
 
 async function renderBell() {
-  let on = tgLinked;
-  if (useWebPush) {
-    try { on = on || (Notification.permission === 'granted' && !!(await currentSubscription())); } catch {}
-  }
+  if (!useWebPush) return;
+  let on = false;
+  try { on = Notification.permission === 'granted' && !!(await currentSubscription()); } catch {}
   $('ico-bell').toggleAttribute('hidden', !on);
   $('ico-bell-off').toggleAttribute('hidden', on);
   $('btn-bell').classList.toggle('dim', !on);
 }
 
 async function syncPushSubscription() {
-  await refreshTgStatus();
+  if (!useWebPush) return;
   try {
-    if (useWebPush && Notification.permission === 'granted') {
+    if (Notification.permission === 'granted') {
       const sub = await currentSubscription();
       if (sub) await api('POST', '/api/push/subscribe', { ...ident(), subscription: sub.toJSON() });
     }
@@ -666,37 +677,14 @@ async function syncPushSubscription() {
   renderBell();
 }
 
-document.addEventListener('visibilitychange', () => {
-  if (!document.hidden && room) refreshTgStatus().then(renderBell);
-});
-
-async function telegramBell() {
-  const s = await refreshTgStatus();
-  if (!s) return toast('Не удалось связаться с сервером', 4000);
-  if (!s.enabled) return toast('Уведомления через Telegram ещё не настроены на сервере', 5000);
-  if (tgLinked) {
-    if (!confirm('Отключить уведомления в Telegram?')) return;
-    await api('POST', '/api/tg/unlink', ident());
-    tgLinked = false;
-    toast('Уведомления в Telegram выключены');
-    return renderBell();
-  }
-  const { url } = await api('POST', '/api/tg/link', ident());
-  if (!/^https:\/\/t\.me\//.test(url)) throw new Error('неожиданный ответ сервера');
-  toast('Нажми «Старт» в Telegram — и уведомления будут приходить туда', 6000);
-  if (native) {
-    // Capacitor открывает адреса вне нашего сервера во внешнем приложении (Telegram/Safari)
-    location.href = url;
-  } else if (!window.open(url, '_blank')) {
-    location.href = url;
-  }
+// Адреса вне нашего сервера: в приложении Capacitor сам откроет их во внешнем приложении.
+function openExternal(url) {
+  if (native) location.href = url;
+  else if (!window.open(url, '_blank')) location.href = url;
 }
 
 $('btn-bell').onclick = async () => {
-  if (!useWebPush) {
-    try { await telegramBell(); } catch (e) { toast(`Не удалось: ${e.message}`, 5000); }
-    return;
-  }
+  if (!useWebPush) return;
   try {
     const existing = await currentSubscription();
     if (existing && Notification.permission === 'granted') {
@@ -1100,6 +1088,24 @@ $('url-form').onsubmit = async (e) => {
   }
 };
 
+// Видео через Telegram-бота: Telegram сам догружает большие файлы в фоне.
+let tgInfo = null;
+api('GET', '/api/tg/info')
+  .then((r) => { tgInfo = r; $('tg-send').hidden = !r?.enabled; })
+  .catch(() => {});
+
+$('btn-tg-send').onclick = async () => {
+  if (!room || !tgInfo?.enabled) return;
+  try {
+    const { url } = await api('POST', '/api/tg/room-link', { ...ident(), room: room.code });
+    if (!/^https:\/\/t\.me\//.test(url || '')) throw new Error('неожиданный ответ сервера');
+    toast('Отправь боту видео — оно появится здесь у обоих', 5000);
+    openExternal(url);
+  } catch (e) {
+    toast(e.status === 503 ? 'Telegram-бот сейчас недоступен' : `Не удалось: ${e.message}`, 4000);
+  }
+};
+
 $('file-input').onchange = (e) => {
   const file = e.target.files[0];
   e.target.value = '';
@@ -1200,14 +1206,42 @@ const STATUS = {
   error: 'ошибка',
 };
 
+const ACTIVE = new Set(['uploading', 'downloading', 'processing']);
+const stripShown = new Set(); // mediaId, которые были видны в полосе прогресса
+
+function stripLabel(s) {
+  if (s.status === 'uploading') return 'загружается';
+  if (s.status === 'downloading') return s.via === 'telegram' ? 'скачивается из Telegram' : 'сервер скачивает';
+  return 'обрабатывается';
+}
+
+function renderProgressStrip(items) {
+  const box = $('progress-strip');
+  const active = items.filter((s) => ACTIVE.has(s.status));
+  box.innerHTML = '';
+  box.hidden = !active.length;
+  for (const s of active.slice(0, 2)) {
+    stripShown.add(s.mediaId);
+    const row = el('div', 'ps-row');
+    const pct = Math.floor((s.progress || 0) * 100);
+    const who = s.by?.name ? `${s.by.name}: ` : '';
+    row.appendChild(el('div', 'ps-text', `${who}«${s.title || 'видео'}» — ${stripLabel(s)}${pct ? ` ${pct}%` : ''}`));
+    const bar = el('div', 'bar');
+    const i = el('i');
+    i.style.width = `${pct}%`;
+    bar.appendChild(i);
+    row.appendChild(bar);
+    box.appendChild(row);
+  }
+  if (active.length > 2) box.appendChild(el('div', 'ps-more', `+${active.length - 2}`));
+}
+
 function renderUploads() {
-  const ul = $('uploads');
-  if (!ul || !room) return;
-  ul.innerHTML = '';
+  if (!room) return;
   const items = new Map();
   for (const [id, s] of room.uploads) items.set(id, { ...s });
   for (const [id, l] of localUploads) {
-    const s = items.get(id) || { mediaId: id, title: l.title, status: 'uploading', progress: 0 };
+    const s = items.get(id) || { mediaId: id, title: l.title, status: 'uploading', progress: 0, by: { name: profile?.name } };
     if (l.state === 'active') {
       s.status = 'uploading';
       s.progress = (l.received + l.sent) / l.size;
@@ -1218,6 +1252,10 @@ function renderUploads() {
     }
     items.set(id, s);
   }
+  renderProgressStrip([...items.values()]);
+  const ul = $('uploads');
+  if (!ul || $('sheet').hidden) return;
+  ul.innerHTML = '';
   const arr = [...items.values()].reverse().slice(0, 8);
   for (const s of arr) {
     const li = el('li');

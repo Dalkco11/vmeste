@@ -30,9 +30,11 @@ vmeste/
 | `FFMPEG_WRAP` | пусто (→ `nice -n 15`) | префикс команды ffmpeg, в проде `systemd-run --scope -q -p CPUQuota=100% -p MemoryMax=700M nice -n 15` |
 | `YTDLP_BIN` | `yt-dlp` | путь к yt-dlp |
 | `YTDLP_COOKIES` | пусто | файл cookies для yt-dlp |
-| `PUBLIC_URL` | `https://vmeste.20tps.bond` | внешний адрес (кнопки в Telegram, источник SideStore) |
-| `TELEGRAM_BOT_TOKEN` | пусто | токен бота; без него Telegram отключён |
-| `TELEGRAM_API_BASE` | `https://api.telegram.org` | база Bot API (для тестов) |
+| `PUBLIC_URL` | `https://vmeste.20tps.bond` | внешний адрес (`/open/r`, источник SideStore) |
+| `TELEGRAM_BOT_TOKEN` | пусто | токен бота; без него приём видео из Telegram отключён |
+| `TELEGRAM_API_BASE` | `https://api.telegram.org` | база Bot API; в проде локальный `http://127.0.0.1:8081` |
+| `TGAPI_DIR` | `<DATA_DIR>/tgapi` | `--dir` локального Bot API (для прогресса скачивания) |
+| `TGAPI_TMP_DIR` | `<DATA_DIR>/tgapi-tmp` | `--temp-dir` локального Bot API |
 | `GITHUB_REPO` | `Dalkco11/vmeste` | репозиторий, из релизов которого строится `/sidestore.json` |
 | `GITHUB_API_BASE` | `https://api.github.com` | база GitHub API (для тестов) |
 
@@ -113,32 +115,40 @@ msg    = { id, kind: 'user'|'system', clientId?, name?, color?, text, ts,
 
 ## Секрет устройства (`deviceKey`)
 
-`clientId` публичен (виден всем в `members`/`msg`), поэтому push и Telegram привязаны ещё и к секрету.
+`clientId` публичен (виден всем в `members`/`msg`), поэтому push и привязка Telegram к комнате требуют ещё и секрета.
 Клиент генерирует `deviceKey` (64 hex, случайный, в localStorage) и шлёт его в WS `join` и в каждый
 вызов `/api/push/*` и `/api/tg/*`. Сервер хранит `clientId → sha256(deviceKey)` в `DATA_DIR/devices.json`
 (до 2000 записей, вытесняются давно не заходившие).
 
 - Первый `join` с ключом привязывает его. Другой ключ для того же `clientId` → `{t:'error', code:'bad_device'}`,
   входа нет (клиент должен сгенерировать новый `clientId`).
-- `join` без ключа (старые PWA) работает, но push и Telegram такому клиенту недоступны.
+- `join` без ключа (старые PWA) работает, но push и ссылка на Telegram такому клиенту недоступны.
 - `POST /api/push/subscribe|unsubscribe` требуют `{clientId, deviceKey}`; не совпало → `403 {error:'bad_device'}`.
 
-## Telegram-уведомления
+## Telegram: видео в комнату
 
-Бот на long polling (`getUpdates`, offset и привязки — в `DATA_DIR/tg.json`). Каждый `clientId`, который сейчас
-не смотрит комнату, получает и web push (если подписан), и Telegram (если привязан) — независимо.
-Триггеры те же: чат, реакция на своё сообщение, смена видео. Сообщение: `<b>{имя}</b>\n{текст}` + кнопка
-«Открыть» → `{PUBLIC_URL}/open/r/{code}`. Не чаще 1 сообщения в секунду на чат; 429 — ждём `retry_after` и
-повторяем один раз; 403 (бот заблокирован) — чат отвязывается.
+Бот принимает видео и включает его в комнате. Работает через локальный Bot API
+(`telegram-bot-api --local`, файлы до 2 ГБ): `getFile` скачивает файл на диск и возвращает абсолютный
+`file_path`. Long polling (`getUpdates`), offset и привязки чатов — в `DATA_DIR/tg.json`
+(`chats: {chatId: {room, name}}`; старые `links` игнорируются). Уведомлений в Telegram нет — только web push.
 
-- `POST /api/tg/status {clientId, deviceKey}` → `{enabled, bot, linked}` (`linked` только при совпавшем ключе).
-- `POST /api/tg/link {clientId, deviceKey}` → `{url:'https://t.me/<bot>?start=<token>'}`; токен 32 символа
-  base64url, одноразовый, живёт 15 минут (в памяти). `503`, если бот не запущен.
-- `POST /api/tg/unlink {clientId, deviceKey}` → `{ok:true}`, отвязывает все чаты клиента.
-- Ошибка ключа → `403 {error:'bad_device'}`.
-- Команды бота: `/start <token>` — привязать чат (у клиента до 3 чатов, при переполнении вытесняется самый старый;
-  чат привязан к одному клиенту, повторная привязка переносит его); `/start` без/с плохим токеном — подсказка;
-  `/stop` — отвязать этот чат.
+- `GET /api/tg/info` → `{enabled, bot}`.
+- `POST /api/tg/room-link {room, clientId, deviceKey}` → `{url:'https://t.me/<bot>?start=<token>', bot}`.
+  Токен 32 символа base64url, одноразовый, 15 минут, в памяти. `403 bad_device`, `404 room_not_found`,
+  `503 tg_disabled` (бот выключен или ещё не стартовал).
+- Бот: `/start <token>` привязывает личный чат к комнате (чат → одна комната, повторная привязка переносит);
+  `/stop` отвязывает; из непривязанного чата — подсказка «Открой комнату во «Вместе» → «Видео» → «Прислать видео в Telegram»».
+- Из привязанного чата принимаются: `video`, `document` с `video/*` или расширением mp4/mkv/mov/avi/webm/m4v/ts/3gp
+  (в том числе пересланные), и текст со ссылкой http(s). Файл > 2000 МБ отклоняется.
+  Название: имя файла без расширения → подпись (≤ 120) → «Видео из Telegram».
+- Файл: запись загрузки (`upload`, `by.name` = имя в Telegram, `via:'telegram'`) со статусом `downloading`;
+  прогресс = прирост размера файлов в `TGAPI_DIR`+`TGAPI_TMP_DIR` / размер файла (раз в секунду, ≤ 0.99).
+  После `getFile` файл переносится в `tmp/<mediaId>.part` и идёт в обычную очередь ffprobe/ремукс/перекодирование
+  → `processing` → `ready` → комната переключается. Одно скачивание из Telegram за раз, остальные в очереди (до 5).
+- Ссылка: тот же путь, что `POST /api/fetch` (защита от SSRF, yt-dlp, одно скачивание за раз).
+- Статус в чате: одно сообщение «⏬ Скачиваю «…» N%» → «⚙️ Обрабатываю… N%» → «✅ Готово!…» / «❌ причина»;
+  редактируется не чаще раза в 3 с (429 учитывается). Сообщения боту уходят не чаще 1 в секунду на чат.
+- В WS-сообщении `upload` для таких загрузок есть поле `via: 'telegram'`.
 
 ## Мост для ссылок и обновления приложения
 
