@@ -3,7 +3,6 @@ data/
 env
 *.ipa
 .DS_Store
-.claude/settings.local.json
 
 # iOS (Capacitor)
 ios/App/Pods/
@@ -12,3 +11,4 @@ ios/App/App/public/
 ios/DerivedData/
 *.xcuserstate
 xcuserdata/
+.claude/
