@@ -1137,6 +1137,9 @@ $('btn-emoji').onclick = () => {
   if (!panel.hidden) { reactPop.hidden = true; $('msg-input').blur(); scrollChat(); }
 };
 $('msg-input').addEventListener('focus', () => { panel.hidden = true; setTimeout(() => scrollChat(), 300); });
+// Клавиатура открыта — нижний отступ под полоску «домой» не нужен (она под клавиатурой)
+$('msg-input').addEventListener('focus', () => document.body.classList.add('kb'));
+$('msg-input').addEventListener('blur', () => document.body.classList.remove('kb'));
 
 /* ---------------- выбор видео ---------------- */
 function openSheet() { $('sheet').hidden = false; renderUploads(); }
@@ -1438,6 +1441,9 @@ $('btn-source-later').onclick = () => {
   store('vmeste.sourceAdded', 1);
   renderAutoUpdateCard();
 };
+
+// iOS-приложение: убираем панель «⌃ ⌄ ✓» над клавиатурой — она только съедает место
+if (platform === 'ios') window.Capacitor?.Plugins?.Keyboard?.setAccessoryBarVisible?.({ isVisible: false })?.catch?.(() => {});
 
 if (native && CapApp) {
   try {

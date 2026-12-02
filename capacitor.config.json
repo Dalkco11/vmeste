@@ -6,5 +6,11 @@
   "server": {
     "url": "https://vmeste.20tps.bond",
     "errorPath": "offline.html"
+  },
+  "plugins": {
+    "Keyboard": {
+      "resize": "native",
+      "resizeOnFullScreen": true
+    }
   }
 }
