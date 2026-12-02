@@ -15,6 +15,9 @@ function store(key, val) {
   } catch { return null; }
 }
 
+// имена файлов вида «Фильм_2_серия» показываем с пробелами
+const prettyTitle = (t) => String(t || '').replace(/_+/g, ' ').replace(/\s+/g, ' ').trim();
+
 function el(tag, cls, text) {
   const e = document.createElement(tag);
   if (cls) e.className = cls;
@@ -103,6 +106,12 @@ let profile = store('vmeste.profile');
 
 const native = !!window.Capacitor?.isNativePlatform?.();
 const platform = window.Capacitor?.getPlatform?.() || 'web';
+// Ярлык «Вместе» для Linux открывает окно с ?app=desktop — это уже приложение, «установить» не предлагаем
+if (new URLSearchParams(location.search).get('app') === 'desktop') {
+  try { localStorage.setItem('vmeste.desktopApp', '1'); } catch {}
+  history.replaceState(null, '', location.pathname);
+}
+const desktopApp = (() => { try { return localStorage.getItem('vmeste.desktopApp') === '1'; } catch { return false; } })();
 const CapApp = window.Capacitor?.Plugins?.App;
 
 function askProfile() {
@@ -169,7 +178,7 @@ function showHome() {
     const b = el('button');
     const left = el('div');
     left.appendChild(el('div', 'code', r.code));
-    if (r.title) left.appendChild(el('div', 'muted small', r.title));
+    if (r.title) left.appendChild(el('div', 'muted small recent-title', prettyTitle(r.title)));
     b.appendChild(left);
     b.appendChild(el('span', 'muted', '→'));
     b.onclick = () => go(`/r/${r.code}`);
@@ -179,7 +188,7 @@ function showHome() {
   const standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone;
   const hint = $('install-hint');
   renderAutoUpdateCard();
-  if (native) {
+  if (native || desktopApp) {
     hint.hidden = true;
   } else if (isIOS && !standalone) {
     hint.hidden = false;
@@ -438,7 +447,7 @@ function applyState(state, action, by) {
 /* ---------------- шапка и участники ---------------- */
 function renderTitle() {
   const src = room?.state?.source;
-  const title = src ? (src.title || host.title || (src.kind === 'youtube' ? 'YouTube' : 'Видео')) : 'Ничего не выбрано';
+  const title = src ? (prettyTitle(src.title) || host.title || (src.kind === 'youtube' ? 'YouTube' : 'Видео')) : 'Ничего не выбрано';
   $('now-title').textContent = title;
   document.title = src ? `${title} — Вместе` : 'Вместе';
   if ('mediaSession' in navigator && src) {
@@ -1321,7 +1330,7 @@ function renderUploads() {
   for (const s of arr) {
     const li = el('li');
     const top = el('div', 'u-top');
-    top.appendChild(el('span', 'u-title', s.title || 'Видео'));
+    top.appendChild(el('span', 'u-title', prettyTitle(s.title) || 'Видео'));
     let label = STATUS[s.status] || s.status;
     if (s.status === 'error' && s.error) label = s.error;
     else if (s.status !== 'ready' && s.progress) label += ` ${Math.floor(s.progress * 100)}%`;

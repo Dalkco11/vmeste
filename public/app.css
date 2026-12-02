@@ -346,3 +346,7 @@ body.native-pip #progress-strip, body.native-pip .emoji-panel, body.native-pip .
 body.native-pip .toasts, body.native-pip .sync-badge { display: none !important; }
 body.native-pip #room { padding: 0; background: #000; }
 body.native-pip .stage { position: fixed; inset: 0; max-height: none; height: 100vh; aspect-ratio: auto; z-index: 1; }
+
+.recent li button > div { min-width: 0; flex: 1; }
+.recent li .recent-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.recent li button > span { flex: none; margin-left: 10px; }
