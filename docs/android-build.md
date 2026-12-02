@@ -1,0 +1,19 @@
+# Сборка Android-приложения
+
+Оболочка Capacitor 8 (`android/`), грузит `https://vmeste.20tps.bond`; ставится подписанным APK с нашего сервера (без Play Store, без push).
+Собирается в GitHub Actions (`.github/workflows/android.yml`, `ubuntu-latest`, JDK 21): `Vmeste-X.Y.Z-B.apk` (X.Y.Z — версия из тега, B — номер запуска CI = `versionCode`).
+
+- **Тест:** Actions → «Android build» → Run workflow (`version`, по умолчанию `0.0.0`); APK в Artifacts, 7 дней.
+- **Релиз:** `git tag vX.Y.Z && git push --tags` — APK прикрепляется к тому же GitHub Release, что и `.ipa`.
+- **Секреты репозитория:** `ANDROID_KEYSTORE_B64` (base64 PKCS12), `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` (пароль ключа = пароль хранилища).
+  Ключ создать один раз и беречь: сменится ключ — обновление поверх не встанет.
+  `keytool -genkeypair -storetype PKCS12 -keystore release.p12 -alias vmeste -keyalg RSA -keysize 2048 -validity 36500`, затем `base64 -w0 release.p12`.
+- Без этих секретов CI падает (APK без подписи не отдаём). Локально: `npm ci && npx cap sync android` (без JDK/SDK собрать нельзя).
+- Gradle: `-PappVersionName=X.Y.Z -PappVersionCode=N` (по умолчанию 1.0.0 / 1); подпись из env `ANDROID_KEYSTORE_PATH/PASSWORD`, `ANDROID_KEY_ALIAS`.
+
+## Для веб-клиента
+- Ссылки `vmeste://r/<код>`: `App.addListener('appUrlOpen')` (тёплый старт) и `App.getLaunchUrl()` (холодный), как на iOS.
+- Авто-PiP: `window.Capacitor.Plugins.Pip.setAutoEnter({ enabled: playing, aspectRatio: w / h })` — `enabled: true` пока видео играет;
+  при уходе из приложения (Home/жест) окно уходит в картинку-в-картинке, WebView не ставится на паузу. Соотношение ограничено 1:2.39…2.39:1.
+- Обновление APK: `window.Capacitor.Plugins.AppLauncher.openUrl({ url })` — отдаёт ссылку на APK системному браузеру.
+- Полноэкранное видео (HTML5 fullscreen) и воспроизведение без касания работают в `MainActivity`; камера/микрофон не запрашиваются.
