@@ -12,10 +12,11 @@
   --bad: #f87171;
   --radius: 16px;
   --app-h: 100dvh;
-  --safe-t: env(safe-area-inset-top, 0px);
-  --safe-b: env(safe-area-inset-bottom, 0px);
-  --safe-l: env(safe-area-inset-left, 0px);
-  --safe-r: env(safe-area-inset-right, 0px);
+  /* Android-оболочка (Capacitor SystemBars) передаёт вставки через --safe-area-inset-*, а env() там бывает 0 */
+  --safe-t: max(env(safe-area-inset-top, 0px), var(--safe-area-inset-top, 0px));
+  --safe-b: max(env(safe-area-inset-bottom, 0px), var(--safe-area-inset-bottom, 0px));
+  --safe-l: max(env(safe-area-inset-left, 0px), var(--safe-area-inset-left, 0px));
+  --safe-r: max(env(safe-area-inset-right, 0px), var(--safe-area-inset-right, 0px));
   color-scheme: dark;
 }
 
@@ -350,16 +351,7 @@ body.immersive .stage-top .chat-toggle { display: grid; }
 .stage-top .members .avatar:first-child { margin-left: 0; }
 .stage-top .conn-dot { box-shadow: 0 0 0 2px rgba(0,0,0,.45); }
 
-/* реакции на видео — всплывашка над полем ввода */
 .composer { position: relative; }
-.react-pop {
-  position: absolute; z-index: 15; left: 10px; bottom: calc(100% + 6px); display: flex; gap: 2px; padding: 4px 6px;
-  background: var(--bg-2); border: 1px solid var(--line); border-radius: 26px; box-shadow: 0 8px 28px rgba(0,0,0,.45);
-  animation: popin .15s ease-out;
-}
-@keyframes popin { from { transform: translateY(6px) scale(.95); opacity: 0; } }
-.react-pop button { width: 44px; height: 44px; padding: 0; border: 0; border-radius: 50%; background: transparent; font-size: 26px; }
-.react-pop button:active { transform: scale(1.25); background: var(--bg-3); }
 
 /* ---------- Очередь ---------- */
 .ov-pill { position: relative; }
@@ -477,3 +469,8 @@ body.kb .composer { padding-bottom: 6px; padding-top: 6px; }
 .stage.idle .stage-title { opacity: 0; }
 body.native-pip .stage-title { display: none; }
 @media (min-width: 900px) { .stage-title { font-size: 18px; } }
+
+/* панель смайлов: «Часто», «Реакция на видео», «Все смайлы» */
+.emoji-panel .ep-label { grid-column: 1 / -1; font-size: 11px; font-weight: 600; letter-spacing: .3px; color: var(--muted); padding: 6px 4px 2px; text-transform: uppercase; }
+.emoji-panel .ep-react { background: var(--bg-3); }
+.emoji-panel { max-height: 240px; }

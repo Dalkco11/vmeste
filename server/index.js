@@ -1114,6 +1114,14 @@ function onMessage(ws, m) {
       broadcast(room, { t: 'reaction', from: { id: ctx.id, name: member.name, color: member.color }, emoji });
       return;
     }
+    case 'ring': {
+      // «позвать» — звонок у всех в комнате, включая нажавшего; не чаще раза в 3 с
+      const now = Date.now();
+      if (now - (ws.lastRing || 0) < 3000) return;
+      ws.lastRing = now;
+      broadcast(room, { t: 'ring', from: { id: ctx.id, name: member.name, color: member.color } });
+      return;
+    }
     case 'profile': {
       member.name = cleanStr(m.name, 40, member.name);
       member.color = cleanColor(m.color);

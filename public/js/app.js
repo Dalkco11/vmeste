@@ -388,6 +388,14 @@ function onMessage(m) {
       break;
     }
     case 'reaction': floatReaction(m.emoji, m.from?.id !== room.you ? m.from?.name : ''); break;
+    case 'ring': {
+      playChime();
+      const mine = m.from?.id === room.you;
+      toast(mine ? '🔔 Ты позвал(а) всех' : `🔔 ${m.from?.name || 'Кто-то'} зовёт!`, 3000);
+      if (!mine) navigator.vibrate?.([120, 80, 120]);
+      floatReaction('🔔', mine ? '' : m.from?.name);
+      break;
+    }
     case 'upload': {
       const prev = room.uploads.get(m.mediaId);
       room.uploads.set(m.mediaId, m);
@@ -848,21 +856,11 @@ setInterval(() => {
 }, 3000);
 
 /* ---------------- всплывающие реакции ---------------- */
-const reactPop = $('react-bar');
-for (const b of reactPop.querySelectorAll('button')) {
-  b.onclick = () => {
-    send({ t: 'reaction', emoji: b.dataset.emoji });
-  };
-}
-// 🎉 у поля ввода открывает реакции; закрываются касанием мимо (можно отправить несколько подряд)
-$('btn-react').onclick = (e) => {
-  e.stopPropagation();
-  reactPop.hidden = !reactPop.hidden;
-  if (!reactPop.hidden) $('emoji-panel').hidden = true;
+// 🔔 «позвать»: приятный звонок у всех в комнате, включая нажавшего
+$('btn-ring').onclick = () => {
+  unlockAudio();
+  if (!send({ t: 'ring' })) toast('Нет связи, пробую переподключиться…');
 };
-document.addEventListener('pointerdown', (e) => {
-  if (!reactPop.hidden && !e.target.closest('#react-bar, #btn-react')) reactPop.hidden = true;
-});
 function floatReaction(emoji, name) {
   const f = el('div', 'floater', emoji);
   if (name) f.appendChild(el('small', null, name));
@@ -1155,17 +1153,77 @@ for (const ev of ['pointerdown', 'mousedown']) {
   });
 }
 
+/* звонок «позвать» (Web Audio, без файлов) */
+let audioCtx = null;
+function unlockAudio() {
+  try {
+    audioCtx ||= new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+  } catch {}
+}
+// браузеры разрешают звук только после касания — «разблокируем» при первом же касании
+for (const ev of ['pointerdown', 'keydown']) document.addEventListener(ev, unlockAudio, { once: true, capture: true });
+function playChime() {
+  unlockAudio();
+  const ctx = audioCtx;
+  if (!ctx) return;
+  const t0 = ctx.currentTime + 0.02;
+  const master = ctx.createGain();
+  master.gain.value = 0.35;
+  master.connect(ctx.destination);
+  // мягкий двухтональный колокольчик: основной тон + тихий обертон, плавное затухание
+  [[987.8, 0], [1318.5, 0.16]].forEach(([f, dt]) => {
+    for (const [mult, vol] of [[1, 1], [2.01, 0.25], [3.0, 0.08]]) {
+      const o = ctx.createOscillator();
+      const g = ctx.createGain();
+      o.type = 'sine';
+      o.frequency.value = f * mult;
+      g.gain.setValueAtTime(0.0001, t0 + dt);
+      g.gain.exponentialRampToValueAtTime(vol, t0 + dt + 0.012);
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + dt + 1.6);
+      o.connect(g).connect(master);
+      o.start(t0 + dt);
+      o.stop(t0 + dt + 1.7);
+    }
+  });
+}
+
 /* смайлы */
 const panel = $('emoji-panel');
-for (const em of EMOJIS) {
-  const b = el('button', null, em);
-  b.type = 'button';
-  panel.appendChild(b);
+const VIDEO_REACTS = ['❤️', '😂', '😮', '😭', '🔥', '🥰'];
+const DEFAULT_FREQ = ['❤️', '😂', '🥰', '😭', '🔥', '👍', '😍', '😘'];
+function emojiUse() { return store('vmeste.emojiUse') || {}; }
+function frequentEmojis() {
+  const use = emojiUse();
+  const top = Object.entries(use).sort((a, b) => b[1] - a[1]).map(([e]) => e).slice(0, 8);
+  for (const e of DEFAULT_FREQ) if (top.length < 8 && !top.includes(e)) top.push(e);
+  return top;
 }
+function renderEmojiPanel() {
+  panel.innerHTML = '';
+  const label = (t) => panel.appendChild(el('div', 'ep-label', t));
+  const btn = (em, react) => {
+    const b = el('button', react ? 'ep-react' : null, em);
+    b.type = 'button';
+    if (react) b.dataset.react = em;
+    panel.appendChild(b);
+  };
+  label('Часто');
+  frequentEmojis().forEach((e) => btn(e));
+  label('Реакция на видео — всплывёт у всех');
+  VIDEO_REACTS.forEach((e) => btn(e, true));
+  label('Все смайлы');
+  EMOJIS.forEach((e) => btn(e));
+}
+renderEmojiPanel();
 panel.addEventListener('pointerdown', (e) => e.preventDefault()); // не забирать фокус
 panel.addEventListener('click', (e) => {
   const b = e.target.closest('button');
   if (!b) return;
+  if (b.dataset.react) { send({ t: 'reaction', emoji: b.dataset.react }); return; }
+  const use = emojiUse();
+  use[b.textContent] = (use[b.textContent] || 0) + 1;
+  store('vmeste.emojiUse', use);
   const input = $('msg-input');
   const s = input.selectionStart ?? input.value.length;
   const en = input.selectionEnd ?? input.value.length;
@@ -1175,7 +1233,7 @@ panel.addEventListener('click', (e) => {
 });
 $('btn-emoji').onclick = () => {
   panel.hidden = !panel.hidden;
-  if (!panel.hidden) { reactPop.hidden = true; $('msg-input').blur(); scrollChat(); }
+  if (!panel.hidden) { renderEmojiPanel(); $('msg-input').blur(); scrollChat(); }
 };
 // открыли клавиатуру — как в Rave, сразу показываем последние сообщения
 $('msg-input').addEventListener('focus', () => {
