@@ -67,6 +67,7 @@ const CODE_ALPHABET = 'abcdefghjkmnpqrstuvwxyz23456789';
 const MAX_MESSAGES = 300;
 const MAX_ROOMS = 10000;
 const MAX_MEMBERS = 12;
+const MAX_QUEUE = 50;
 const ROOM_TTL = 30 * 24 * 3600 * 1000;
 const REJOIN_GRACE = 15000;
 const HEARTBEAT_MS = 25000;
@@ -93,6 +94,7 @@ function newRoomObj(code, extra = {}) {
     lastActive: now,
     state: { source: null, playing: false, position: 0, updatedAt: now, rate: 1, seq: 0 },
     messages: [],
+    queue: [], // [{id, source, by:{name}, at}] — очередь видео
     known: [], // [{clientId, name}] — кто когда-либо заходил (для push)
     uploads: new Map(), // mediaId -> {mediaId,title,status,progress,error,by}
     // runtime only
@@ -112,6 +114,14 @@ function loadRooms() {
     const room = newRoomObj(r.code, { createdAt: r.createdAt || now, lastActive: r.lastActive || now });
     if (r.state && typeof r.state === 'object') {
       room.state = { ...room.state, ...r.state, playing: false, rate: 1 };
+    }
+    if (Array.isArray(r.queue)) {
+      for (const it of r.queue) {
+        const src = it && (it.source?.kind === 'file' && /^[a-f0-9]{32}$/.test(it.source.mediaId || '') && fs.existsSync(path.join(MEDIA_DIR, `${it.source.mediaId}.mp4`))
+          ? it.source : cleanSource(it?.source));
+        if (!src || room.queue.length >= MAX_QUEUE) continue;
+        room.queue.push({ id: typeof it.id === 'string' && /^[a-f0-9]{12}$/.test(it.id) ? it.id : rid(), source: src, by: { name: cleanStr(it.by?.name, 40, 'Гость') }, at: Number(it.at) || now });
+      }
     }
     if (Array.isArray(r.known)) room.known = r.known.filter((k) => k && typeof k.clientId === 'string').slice(-20);
     if (Array.isArray(r.messages)) room.messages = r.messages.slice(-MAX_MESSAGES).map((x) => ({ replyTo: null, reactions: {}, ...x }));
@@ -135,6 +145,7 @@ function serialize() {
       state: r.state,
       messages: r.messages.slice(-MAX_MESSAGES),
       known: r.known,
+      queue: r.queue,
       uploads: [...r.uploads.values()],
     })),
   });
@@ -477,7 +488,7 @@ function tgWatch(entry, status) {
   const iv = setInterval(() => {
     if (tgAbort.signal.aborted || Date.now() - t0 > 6 * H) return clearInterval(iv);
     const pct = Math.round((entry.progress || 0) * 100);
-    if (entry.status === 'ready') { clearInterval(iv); status.update('✅ Готово! Уже включил у вас в комнате.', true); }
+    if (entry.status === 'ready') { clearInterval(iv); status.update(entry.queuePos ? `✅ Готово! Добавил в очередь (№${entry.queuePos}).` : '✅ Готово! Включил у вас в комнате.', true); }
     else if (entry.status === 'error') { clearInterval(iv); status.update(`❌ ${entry.error || 'Не удалось загрузить видео'}`, true); }
     else if (entry.status === 'processing') status.update(`⚙️ Обрабатываю… ${pct}%`);
     else status.update(`⏬ Скачиваю «${entry.title}»… ${pct}%`);
@@ -1029,23 +1040,28 @@ function onMessage(ws, m) {
       // убрать видео; reason:'ended' — авто после конца, только если это всё ещё то же видео
       if (!room.state.source || !allow(ws)) return;
       if (m.reason === 'ended' && m.seq !== room.state.seq) return;
-      setSource(room, null, m.reason === 'ended' ? null : ctx);
+      if (m.reason === 'ended') {
+        const next = room.queue.shift();
+        if (next) { broadcastQueue(room); setSource(room, next.source, null); }
+        else setSource(room, null, null);
+      } else setSource(room, null, ctx);
       return;
     }
     case 'source': {
-      const s = m.source;
-      if (!s || typeof s !== 'object') return;
-      let source = null;
-      if (s.kind === 'youtube') {
-        if (typeof s.videoId !== 'string' || !/^[\w-]{5,32}$/.test(s.videoId)) return;
-        source = { kind: 'youtube', videoId: s.videoId, title: cleanStr(s.title, 200) };
-      } else if (s.kind === 'url') {
-        if (typeof s.url !== 'string' || s.url.length > 2048) return;
-        let u; try { u = new URL(s.url); } catch { return; }
-        if (u.protocol !== 'http:' && u.protocol !== 'https:') return;
-        source = { kind: 'url', url: s.url, title: cleanStr(s.title, 200) };
-      } else return;
+      const source = cleanSource(m.source);
+      if (!source) return;
       setSource(room, source, ctx);
+      return;
+    }
+    case 'queue': {
+      if (!allow(ws)) return;
+      return onQueueOp(room, ctx, m);
+    }
+    case 'next': {
+      if (!allow(ws)) return;
+      const next = room.queue.shift();
+      if (next) { broadcastQueue(room); setSource(room, next.source, ctx); }
+      else if (room.state.source) setSource(room, null, ctx);
       return;
     }
     case 'control': {
@@ -1091,6 +1107,79 @@ function onMessage(ws, m) {
       member.color = cleanColor(m.color);
       broadcastMembers(room);
       return;
+    }
+  }
+}
+
+function cleanSource(s) {
+  if (!s || typeof s !== 'object') return null;
+  if (s.kind === 'youtube') {
+    if (typeof s.videoId !== 'string' || !/^[\w-]{5,32}$/.test(s.videoId)) return null;
+    return { kind: 'youtube', videoId: s.videoId, title: cleanStr(s.title, 200) };
+  }
+  if (s.kind === 'url') {
+    if (typeof s.url !== 'string' || s.url.length > 2048) return null;
+    let u; try { u = new URL(s.url); } catch { return null; }
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+    return { kind: 'url', url: s.url, title: cleanStr(s.title, 200) };
+  }
+  return null;
+}
+
+// ---- очередь видео
+function broadcastQueue(room) {
+  touch(room);
+  broadcast(room, { t: 'queue', queue: room.queue });
+}
+/** кладёт в очередь (в конец или в начало); возвращает элемент или null, если очередь полна */
+function enqueueSource(room, source, byName, front = false) {
+  if (room.queue.length >= MAX_QUEUE) return null;
+  const item = { id: crypto.randomBytes(6).toString('hex'), source, by: { name: byName }, at: Date.now() };
+  if (front) room.queue.unshift(item); else room.queue.push(item);
+  return item;
+}
+function onQueueOp(room, ctx, m) {
+  const by = ctx.member.name;
+  switch (m.op) {
+    case 'add':
+    case 'addMany': {
+      const raw = m.op === 'add' ? [m.source] : (Array.isArray(m.sources) ? m.sources.slice(0, MAX_QUEUE) : []);
+      let changed = false, playFirst = null;
+      for (const r of raw) {
+        const source = cleanSource(r);
+        if (!source) continue;
+        if (!room.state.source && !playFirst) { playFirst = source; continue; }
+        if (enqueueSource(room, source, by, m.op === 'add' && m.front === true)) changed = true;
+      }
+      if (changed) broadcastQueue(room);
+      if (playFirst) setSource(room, playFirst, ctx);
+      return;
+    }
+    case 'remove': {
+      const i = room.queue.findIndex((x) => x.id === m.id);
+      if (i < 0) return;
+      room.queue.splice(i, 1);
+      return broadcastQueue(room);
+    }
+    case 'move': {
+      const i = room.queue.findIndex((x) => x.id === m.id);
+      const to = Number(m.to);
+      if (i < 0 || !Number.isFinite(to)) return;
+      const [it] = room.queue.splice(i, 1);
+      room.queue.splice(Math.min(Math.max(Math.trunc(to), 0), room.queue.length), 0, it);
+      return broadcastQueue(room);
+    }
+    case 'play': {
+      const i = room.queue.findIndex((x) => x.id === m.id);
+      if (i < 0) return;
+      const [it] = room.queue.splice(i, 1);
+      broadcastQueue(room);
+      return setSource(room, it.source, ctx);
+    }
+    case 'clearAll': {
+      if (!room.queue.length) return;
+      room.queue = [];
+      return broadcastQueue(room);
     }
   }
 }
@@ -1160,6 +1249,7 @@ function onJoin(ws, m) {
       messages: room.messages,
       members: membersOf(room),
       uploads: [...room.uploads.values()],
+      queue: room.queue,
     },
   });
   broadcastMembers(room, id);
@@ -1200,6 +1290,7 @@ function referencedMedia() {
   for (const r of rooms.values()) {
     const s = r.state.source;
     if (s?.kind === 'file' && s.mediaId) set.add(s.mediaId);
+    for (const q of r.queue) if (q.source?.kind === 'file' && q.source.mediaId) set.add(q.source.mediaId);
   }
   return set;
 }
@@ -1680,8 +1771,14 @@ async function processUpload(room, entry, part, session) {
 
   const source = { kind: 'file', url: `/media/${id}.mp4`, mediaId: id, title: entry.title, duration: Math.round(p.duration * 100) / 100 };
   if (session) session.last = Date.now();
+  const alive = rooms.get(room.code) === room;
+  const playNow = alive && !room.state.source;
+  if (alive && !playNow) {
+    const item = enqueueSource(room, source, entry.by?.name || 'Гость');
+    if (item) { entry.queuePos = room.queue.length; broadcastQueue(room); }
+  }
   setUpload(room, entry, { status: 'ready', progress: 1 });
-  if (rooms.get(room.code) === room) setSource(room, source, null);
+  if (playNow) setSource(room, source, null);
   log(`upload ${id} ready (${p.mode})`);
 }
 
@@ -1805,6 +1902,102 @@ async function handleStatic(req, res, pathname) {
 }
 
 // ---------------------------------------------------------------- http server
+// ---------------------------------------------------------------- YouTube: поиск и плейлисты (yt-dlp)
+const ytCache = new Map(); // key -> {t, data}
+const ytRate = new Map(); // ip -> {n, reset}
+let ytActive = 0;
+const ytWaiters = [];
+function clientIp(req) {
+  const ra = req.socket.remoteAddress || '';
+  if (ra === '127.0.0.1' || ra === '::1' || ra === '::ffff:127.0.0.1') {
+    const xr = req.headers['x-real-ip'] || String(req.headers['x-forwarded-for'] || '').split(',').pop().trim();
+    if (xr) return String(xr);
+  }
+  return ra;
+}
+function ytRateOk(ip) {
+  const now = Date.now();
+  let r = ytRate.get(ip);
+  if (!r || r.reset < now) {
+    if (ytRate.size > 5000) for (const [k, v] of ytRate) if (v.reset < now) ytRate.delete(k);
+    r = { n: 0, reset: now + 60000 };
+    ytRate.set(ip, r);
+  }
+  return ++r.n <= 30; // поиск идёт по мере набора текста
+}
+async function ytRun(args) {
+  if (ytActive >= 2) {
+    if (ytWaiters.length >= 10) throw Object.assign(new Error('busy'), { code: 'BUSY' });
+    await new Promise((r) => ytWaiters.push(r));
+  } else ytActive++;
+  try {
+    const a = ['--no-config', '--flat-playlist', '-J', '--no-warnings'];
+    if (process.env.YTDLP_JS_RUNTIME) a.push('--js-runtimes', process.env.YTDLP_JS_RUNTIME);
+    a.push(...args);
+    return JSON.parse(await run(YTDLP_BIN, a, { timeoutMs: 25000 }));
+  } finally {
+    const w = ytWaiters.shift();
+    if (w) w(); else ytActive--;
+  }
+}
+function ytItems(node, out = [], max = 200) {
+  for (const e of node?.entries || []) {
+    if (out.length >= max) break;
+    if (!e) continue;
+    if (Array.isArray(e.entries)) { ytItems(e, out, max); continue; }
+    const id = String(e.id || '');
+    if (!/^[\w-]{11}$/.test(id)) continue;
+    out.push({
+      videoId: id,
+      title: cleanStr(e.title, 200, 'Видео'),
+      channel: cleanStr(e.channel || e.uploader, 100),
+      duration: Number.isFinite(Number(e.duration)) && e.duration !== null ? Math.round(Number(e.duration)) : null,
+      thumb: `https://i.ytimg.com/vi/${id}/mqdefault.jpg`,
+      live: e.live_status === 'is_live' || e.is_live === true,
+    });
+  }
+  return out;
+}
+function ytListUrl(raw) {
+  let u;
+  try { u = new URL(String(raw)); } catch { return null; }
+  if (raw.length > 512 || u.protocol !== 'https:' || u.username || u.password || u.port) return null;
+  const h = u.hostname.toLowerCase();
+  if (!['youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com', 'youtu.be'].includes(h)) return null;
+  if (!(u.searchParams.has('list') || /^\/playlist\b/.test(u.pathname) || /^\/@[^/]+/.test(u.pathname) || /^\/channel\//.test(u.pathname))) return null;
+  if (/^\/(@[^/]+|channel\/[^/]+)\/?$/.test(u.pathname)) u.pathname = u.pathname.replace(/\/$/, '') + '/videos';
+  return u.href;
+}
+async function handleYt(req, res, p, url) {
+  if (!ytRateOk(clientIp(req))) return sendJson(res, 429, { error: 'Слишком много запросов, подожди минуту' });
+  const isList = p === '/api/yt/list';
+  let key, args;
+  if (isList) {
+    const target = ytListUrl(url.searchParams.get('url') || '');
+    if (!target) return sendJson(res, 400, { error: 'Нужна ссылка на плейлист или канал YouTube' });
+    key = 'L:' + target;
+    args = ['--playlist-end', '200', '--', target];
+  } else {
+    const q = (url.searchParams.get('q') || '').trim();
+    if (!q || q.length > 120) return sendJson(res, 400, { error: 'Некорректный запрос' });
+    key = 'S:' + q.toLowerCase();
+    args = ['--', `ytsearch20:${q}`];
+  }
+  const hit = ytCache.get(key);
+  if (hit && Date.now() - hit.t < 10 * 60 * 1000) return sendJson(res, 200, hit.data);
+  try {
+    const j = await ytRun(args);
+    const data = { items: ytItems(j, [], isList ? 200 : 20) };
+    if (isList) data.title = cleanStr(j.title, 200);
+    if (ytCache.size > 200) ytCache.delete(ytCache.keys().next().value);
+    ytCache.set(key, { t: Date.now(), data });
+    sendJson(res, 200, data);
+  } catch (e) {
+    warn('yt search failed:', String(e.message).slice(-200));
+    sendJson(res, 502, { error: 'Поиск YouTube не ответил, попробуй ещё раз' });
+  }
+}
+
 const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, 'http://localhost');
@@ -1839,6 +2032,7 @@ const server = http.createServer(async (req, res) => {
     if ((req.method === 'GET' || req.method === 'HEAD') && p === '/sidestore.json') return sendPublicJson(req, res, sidestoreSource());
     if ((req.method === 'GET' || req.method === 'HEAD') && (m = /^\/dl\/android\/([^/]+)$/.exec(p))) return await handleDlAndroid(req, res, m[1]);
     if ((req.method === 'GET' || req.method === 'HEAD') && p === '/android') return handleAndroidPage(req, res);
+    if (req.method === 'GET' && (p === '/api/yt/search' || p === '/api/yt/list')) return await handleYt(req, res, p, url);
     if (req.method === 'GET' && p === '/api/app/android') return sendJson(res, 200, androidInfo());
     if (req.method === 'GET' && p === '/api/app/ios') {
       const v = ssVersions[0];

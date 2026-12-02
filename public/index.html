@@ -66,7 +66,10 @@
         <div class="top-members"><span id="conn-dot" class="conn-dot"></span><div id="members" class="members"></div></div>
         <span id="now-title" class="sr-only">Ничего не выбрано</span><span id="room-code" class="sr-only"></span>
         <div class="top-spacer"></div>
-        <button id="btn-pick" class="ov-btn ov-pill" aria-label="Выбрать видео"><span>🎬</span><b>Видео</b></button>
+        <button id="btn-pick" class="ov-btn ov-pill" aria-label="Выбрать видео"><span>🎬</span><b>Видео</b><i id="pick-badge" class="pick-badge" hidden></i></button>
+        <button id="btn-next" class="ov-btn" aria-label="Следующее видео" hidden>
+          <svg viewBox="0 0 24 24"><path class="fill" d="M5 5v14l9-7zM15 5h3v14h-3z"/></svg>
+        </button>
         <button id="btn-bell" class="ov-btn" aria-label="Уведомления">
           <svg id="ico-bell" viewBox="0 0 24 24"><path d="M6 8a6 6 0 0112 0c0 7 3 8 3 8H3s3-1 3-8M10 21h4"/></svg>
           <svg id="ico-bell-off" viewBox="0 0 24 24" hidden><path d="M6 8a6 6 0 0112 0c0 7 3 8 3 8H3s3-1 3-8M10 21h4M3 3l18 18"/></svg>
@@ -170,27 +173,63 @@
     <div class="sheet-backdrop" data-close></div>
     <div class="sheet-body">
       <div class="sheet-grip"></div>
-      <h2>Что смотрим?</h2>
-      <form id="url-form" class="url-form">
-        <input id="url-input" type="url" inputmode="url" placeholder="Ссылка: YouTube, VK, Rutube, .mp4…" autocomplete="off">
-        <div class="url-actions">
-          <button id="btn-url-watch" class="btn primary" value="watch">Смотреть</button>
-          <button id="btn-url-fetch" class="btn" value="fetch">Через сервер</button>
+      <div id="queue-box" class="queue-box" hidden>
+        <div class="q-head">
+          <h2 id="queue-title">Очередь</h2>
+          <button id="btn-queue-clear" type="button" class="btn ghost small">Очистить очередь</button>
         </div>
-        <p class="muted small">«Через сервер» — сервер сам скачает видео (YouTube без VPN, VK, Rutube и др.), и вы смотрите его оттуда. Занимает пару минут.</p>
-      </form>
-      <div class="or"><span>или</span></div>
-      <label class="btn big upload-btn">
-        <input id="file-input" type="file" accept="video/*,.mkv,.avi,.mov,.m4v,.webm" hidden>
-        📱 Загрузить видео с телефона
-      </label>
-      <div id="tg-send" class="tg-send" hidden>
-        <button id="btn-tg-send" type="button" class="btn big tg-btn">📨 Прислать видео в Telegram</button>
-        <p class="muted small">Удобно для больших файлов: Telegram догрузит видео сам, даже если свернуть его</p>
+        <ul id="queue-list" class="queue-list"></ul>
       </div>
-      <p class="muted small">Видео загрузится на сервер и будет доступно вам обоим. Не сворачивайте приложение, пока идёт загрузка. Файлы хранятся 3 дня.</p>
+      <h2>Что смотрим?</h2>
+      <div class="src-tiles">
+        <button id="btn-yt" type="button" class="src-tile">
+          <span class="src-ico yt"><svg viewBox="0 0 48 48"><rect class="fill" x="4" y="10" width="40" height="28" rx="9"/><path d="M20 17v14l12-7z" fill="#fff" stroke="none"/></svg></span>
+          <span class="src-name">YouTube</span><span class="src-sub">поиск и плейлисты</span>
+        </button>
+        <div id="tg-send" class="src-tile-wrap" hidden>
+          <button id="btn-tg-send" type="button" class="src-tile">
+            <span class="src-ico tg"><svg viewBox="0 0 48 48"><circle class="fill" cx="24" cy="24" r="20"/><path d="M13 23.5l20-8-3.5 17.5-6-4.5-3 3 .5-5.2L30 18l-12 7.3z" fill="#fff" stroke="none"/></svg></span>
+            <span class="src-name">Telegram</span><span class="src-sub">прислать боту</span>
+          </button>
+        </div>
+        <button id="btn-link" type="button" class="src-tile">
+          <span class="src-ico link"><svg viewBox="0 0 48 48"><rect class="fill" x="4" y="4" width="40" height="40" rx="12"/><path d="M21 27l6-6M19.5 21.5l-3 3a4.2 4.2 0 006 6l3-3M28.5 26.5l3-3a4.2 4.2 0 00-6-6l-3 3" stroke="#fff" stroke-width="3" fill="none"/></svg></span>
+          <span class="src-name">Ссылка</span><span class="src-sub">VK, Rutube, .mp4…</span>
+        </button>
+        <label class="src-tile">
+          <input id="file-input" type="file" accept="video/*,.mkv,.avi,.mov,.m4v,.webm" multiple hidden>
+          <span class="src-ico phone"><svg viewBox="0 0 48 48"><rect class="fill" x="4" y="4" width="40" height="40" rx="12"/><rect x="16" y="10" width="16" height="28" rx="3.5" stroke="#fff" stroke-width="3" fill="none"/><path d="M21.5 19v10l8-5z" fill="#fff" stroke="none"/></svg></span>
+          <span class="src-name">С телефона</span><span class="src-sub">одно или много</span>
+        </label>
+      </div>
+      <form id="url-form" class="url-form" hidden>
+        <input id="url-input" type="url" inputmode="url" placeholder="Вставь ссылку: YouTube, VK, Rutube, .mp4…" autocomplete="off">
+        <div class="url-actions">
+          <button id="btn-url-queue" class="btn primary" value="queue" hidden>+ В очередь</button>
+          <button id="btn-url-watch" class="btn primary" value="watch">Смотреть</button>
+        </div>
+      </form>
+      <p class="muted small">Видео с телефона загружается на сервер — не сворачивай приложение, пока идёт загрузка. Для больших файлов удобнее Telegram: он догрузит сам. Файлы хранятся 3 дня.</p>
       <ul id="uploads" class="uploads"></ul>
     </div>
+  </div>
+
+  <!-- Поиск по YouTube -->
+  <div id="yt-panel" class="yt-panel" hidden>
+    <div class="yt-head">
+      <button id="yt-close" type="button" class="icon-btn" aria-label="Закрыть">
+        <svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg>
+      </button>
+      <form id="yt-form" class="yt-form">
+        <input id="yt-q" type="search" enterkeyhint="search" placeholder="Поиск на YouTube или ссылка" autocomplete="off" spellcheck="false">
+      </form>
+    </div>
+    <div id="yt-list-head" class="yt-list-head" hidden>
+      <b id="yt-list-title"></b>
+      <button id="yt-add-all" type="button" class="btn primary small">Всё в очередь</button>
+    </div>
+    <div id="yt-status" class="yt-status muted"></div>
+    <div id="yt-results" class="yt-results"></div>
   </div>
 
   <!-- Профиль -->

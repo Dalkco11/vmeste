@@ -70,12 +70,15 @@ JSON-объекты с полем `t`. Время сервера — `Date.now()
 | `control` | `action:'play'\|'pause'\|'seek', position, playing, seq` | если `seq` ≠ `state.seq` — не применяет и шлёт автору `state` с `action:'reject'`. Иначе `position, playing, updatedAt=now, seq++`, всем `state` |
 | `reaction` | `emoji` | всем `reaction` (всплывающий смайл поверх видео) |
 | `profile` | `name, color` | всем `members` |
+| `queue` | `op` + поля (ниже) | операция над очередью, всем `queue` (лимит частоты как у чата) |
+| `next` | — | следующее из очереди становится текущим (`setSource`, с уведомлением); очередь пуста — видео убирается |
+| `clear` | `reason?: 'ended'`, `seq?` | убирает текущее видео. `reason:'ended'` (авто после конца) применяется только при `seq == state.seq` и **переходит к следующему из очереди**, если оно есть. Без `reason` очередь не трогается |
 
 ### Сервер → клиент
 
 | t | поля |
 |---|---|
-| `welcome` | `you`, `serverTime`, `room: {code, state, messages, members, uploads}` |
+| `welcome` | `you`, `serverTime`, `room: {code, state, messages, members, uploads, queue}` |
 | `state` | `state`, `action` (`play`/`pause`/`seek`/`source`/`reject`), `by: {id, name} \| null` |
 | `members` | `members` |
 | `chat` | `msg` |
@@ -83,6 +86,7 @@ JSON-объекты с полем `t`. Время сервера — `Date.now()
 | `pong` | `c, s` |
 | `reaction` | `from: {id, name, color}`, `emoji` |
 | `upload` | `mediaId, title, status: 'uploading'\|'downloading'\|'processing'\|'ready'\|'error', progress (0..1), error?, by: {name}` |
+| `queue` | `queue: [{id, source, by:{name}, at}]` (целиком, при каждом изменении) |
 | `error` | `code, message` |
 
 ### Структуры
@@ -179,3 +183,31 @@ semver, затем build).
   `Range`, `Cache-Control: public, max-age=86400`); `GET /dl/android/latest.apk` → `302` на новейший. Остальные
   `/dl/...` по-прежнему отдаются из `PUBLIC_DIR`.
 - `GET /android` — страница установки (кнопка «Скачать APK», версия и размер, три шага; «Скоро будет», пока нет файла).
+
+## Очередь видео
+
+`room.queue = [{id /*12 hex*/, source, by:{name}, at}]`, до 50 элементов, хранится в `rooms.json`, приходит в
+`welcome.room.queue`, при любом изменении всем уходит `{t:'queue', queue}`. `source` — как `state.source`
+(`youtube`, `url`, а для загруженных — `file`).
+
+`{t:'queue', op, ...}` от клиента:
+- `add {source, front?}` — `source` проверяется как в сообщении `source`. Если у комнаты **нет** текущего видео — оно
+  сразу играет, в очередь не попадает. Иначе в конец (`front:true` — в начало).
+- `addMany {sources:[…≤50]}` — то же по порядку; первое играет, если комната пуста.
+- `remove {id}`, `move {id, to}` (индекс, обрезается), `play {id}` (становится текущим, из очереди убирается), `clearAll`.
+
+Загрузка, `/api/fetch` и видео из Telegram, ставшие `ready`: если у комнаты есть текущее видео — в **конец** очереди
+(`by` = загрузивший), иначе играют сразу. Ответ бота: «✅ Готово! Включил у вас в комнате.» или
+«✅ Готово! Добавил в очередь (№N).». Сообщение `source` («играть сейчас») заменяет текущее видео и очередь не трогает.
+Файлы из очереди не удаляются очисткой `media/`.
+
+## Поиск YouTube (yt-dlp, без ключа)
+
+- `GET /api/yt/search?q=` (1..120 символов) → `{items:[{videoId, title, channel, duration /*сек|null*/, thumb, live}]}`,
+  `thumb = https://i.ytimg.com/vi/<id>/mqdefault.jpg`. Команда: `yt-dlp --no-config --flat-playlist -J --no-warnings
+  [--js-runtimes $YTDLP_JS_RUNTIME] -- "ytsearch20:<q>"` (q — один аргумент, после `--`).
+- `GET /api/yt/list?url=` — плейлист/канал YouTube (https; `youtube.com`, `www.`, `m.`, `music.`, `youtu.be`; нужен
+  `list=`, `/playlist`, `/@…` или `/channel/…`) → `{title, items}` (до 200; для канала берётся вкладка `/videos`).
+  Иначе `400 {error}`.
+- Таймаут yt-dlp 25 с, не больше 2 одновременно (остальные ждут, очередь ≤ 10), кэш 10 минут, до 10 запросов в минуту
+  с IP (за nginx берётся `X-Real-IP`) → `429`. Сбой → `502 {error:'Поиск YouTube не ответил, попробуй ещё раз'}`.

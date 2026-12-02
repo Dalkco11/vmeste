@@ -263,7 +263,7 @@ const localUploads = new Map(); // mediaId → { file, received, size, title, st
 function enterRoom(code) {
   if (room?.code === code && ws) return;
   leaveRoom();
-  room = { code, state: null, members: [], messages: new Map(), order: [], uploads: new Map(), you: null };
+  room = { code, state: null, members: [], messages: new Map(), order: [], uploads: new Map(), queue: [], you: null };
   $('home').hidden = true;
   $('room').hidden = false;
   $('room-code').textContent = code;
@@ -356,7 +356,9 @@ function onMessage(m) {
       room.order = [];
       for (const msg of m.room.messages) { room.messages.set(msg.id, msg); room.order.push(msg.id); }
       room.uploads = new Map((m.room.uploads || []).map((u) => [u.mediaId, u]));
+      room.queue = Array.isArray(m.room.queue) ? m.room.queue : [];
       applyState(m.room.state, null, null);
+      renderQueue();
       renderMembers();
       renderAllMessages();
       renderUploads();
@@ -369,6 +371,7 @@ function onMessage(m) {
     case 'pong': clock.add(m.c, m.s); break;
     case 'state': applyState(m.state, m.action, m.by); break;
     case 'members': room.members = m.members; renderMembers(); break;
+    case 'queue': room.queue = Array.isArray(m.queue) ? m.queue : []; renderQueue(); break;
     case 'chat': {
       room.messages.set(m.msg.id, m.msg);
       room.order.push(m.msg.id);
@@ -434,6 +437,7 @@ function applyState(state, action, by) {
   renderTitle();
   renderEmpty();
   renderControls();
+  renderQueueControls();
   const mine = by?.id === room.you;
   if (!by || mine || action === 'reject') return;
   const who = by.name;
@@ -514,7 +518,8 @@ function checkEnded() {
   const s = room?.state;
   if (!s?.source || !s.playing || !host.ended || endTimer) return;
   const seq = s.seq;
-  toast('Видео закончилось 🎬', 2500);
+  const next = room.queue?.[0];
+  toast(next ? `Видео закончилось — дальше: ${queueTitle(next.source)}` : 'Видео закончилось 🎬', 3000);
   endTimer = setTimeout(() => {
     endTimer = null;
     if (room?.state?.seq === seq && room.state.source && host.ended) send({ t: 'clear', reason: 'ended', seq });
@@ -1176,24 +1181,117 @@ $('msg-input').addEventListener('focus', () => document.body.classList.add('kb')
 $('msg-input').addEventListener('blur', () => document.body.classList.remove('kb'));
 
 /* ---------------- выбор видео ---------------- */
-function openSheet() { $('sheet').hidden = false; renderUploads(); }
+function openSheet() {
+  $('url-form').hidden = !$('url-input').value; // поле ссылки — только по кнопке «Ссылка»
+  $('sheet').hidden = false;
+  renderUploads(); renderQueue(); renderQueueControls();
+}
 function closeSheet() { $('sheet').hidden = true; }
 $('btn-pick').onclick = openSheet;
 $('btn-pick-empty').onclick = openSheet;
 $('sheet').addEventListener('click', (e) => { if (e.target.dataset.close != null) closeSheet(); });
 
+/* ---------------- очередь ---------------- */
+const YT_ID = /^[\w-]{11}$/;
+const ytThumb = (id) => `https://i.ytimg.com/vi/${id}/mqdefault.jpg`;
+
+function queueTitle(src) {
+  return prettyTitle(src?.title) || (src?.kind === 'youtube' ? 'Видео YouTube' : 'Видео');
+}
+
+function queueAdd(source) {
+  if (!send({ t: 'queue', op: 'add', source })) return toast('Нет связи, пробую переподключиться…');
+  // сервер сразу включает, если сейчас ничего не играет
+  if (room?.state?.source) toast(`Добавлено в очередь (№${(room.queue?.length || 0) + 1})`);
+  else toast(`Включаю: ${queueTitle(source)}`);
+}
+
+function playNow(source) {
+  if (!send({ t: 'source', source })) return toast('Нет связи, пробую переподключиться…');
+}
+
+// Кнопки поверх видео и в поле ссылки зависят от того, играет ли что-то и есть ли очередь
+function renderQueueControls() {
+  const playing = !!room?.state?.source;
+  const n = room?.queue?.length || 0;
+  $('btn-next').hidden = !(playing && n);
+  const badge = $('pick-badge');
+  badge.hidden = !n;
+  badge.textContent = n > 99 ? '99+' : String(n);
+  $('btn-pick').classList.toggle('has-badge', !!n);
+  $('btn-url-queue').hidden = !playing;
+  const watch = $('btn-url-watch');
+  watch.textContent = playing ? 'Включить сейчас' : 'Смотреть';
+  watch.classList.toggle('primary', !playing);
+}
+
+function renderQueue() {
+  if (!room) return;
+  renderQueueControls();
+  const q = room.queue || [];
+  const box = $('queue-box');
+  box.hidden = !q.length;
+  $('queue-title').textContent = `Очередь (${q.length})`;
+  if ($('sheet').hidden) return;
+  const ul = $('queue-list');
+  ul.innerHTML = '';
+  q.forEach((item, i) => {
+    const src = item.source || {};
+    const li = el('li', 'q-row');
+    const th = el('div', 'q-thumb');
+    if (src.kind === 'youtube' && YT_ID.test(src.videoId || '')) {
+      const img = el('img');
+      img.loading = 'lazy';
+      img.referrerPolicy = 'no-referrer';
+      img.alt = '';
+      img.src = ytThumb(src.videoId);
+      th.appendChild(img);
+    } else th.textContent = '🎬';
+    li.appendChild(th);
+    const info = el('div', 'q-info');
+    info.appendChild(el('div', 'q-title', queueTitle(src)));
+    if (item.by?.name) info.appendChild(el('div', 'q-by', `добавил(а) ${item.by.name}`));
+    li.appendChild(info);
+    const acts = el('div', 'q-acts');
+    const btn = (label, aria, fn, disabled) => {
+      const b = el('button', 'q-btn', label);
+      b.type = 'button';
+      b.setAttribute('aria-label', aria);
+      b.disabled = !!disabled;
+      b.onclick = fn;
+      acts.appendChild(b);
+    };
+    btn('▶', 'Включить сейчас', () => send({ t: 'queue', op: 'play', id: item.id }));
+    btn('↑', 'Выше', () => send({ t: 'queue', op: 'move', id: item.id, to: i - 1 }), i === 0);
+    btn('↓', 'Ниже', () => send({ t: 'queue', op: 'move', id: item.id, to: i + 1 }), i === q.length - 1);
+    btn('✕', 'Убрать из очереди', () => send({ t: 'queue', op: 'remove', id: item.id }));
+    li.appendChild(acts);
+    ul.appendChild(li);
+  });
+}
+
+$('btn-queue-clear').onclick = () => {
+  if (!room?.queue?.length) return;
+  if (confirm(`Очистить очередь (${room.queue.length})?`)) send({ t: 'queue', op: 'clearAll' });
+};
+$('btn-next').onclick = () => {
+  if (!room?.queue?.length) return;
+  send({ t: 'next' });
+  poke();
+};
+
 $('url-form').onsubmit = async (e) => {
   e.preventDefault();
-  const mode = e.submitter?.value || 'watch';
+  const mode = e.submitter?.value || (room?.state?.source ? 'queue' : 'watch');
   const url = $('url-input').value.trim();
   if (!url) return toast('Вставь ссылку');
   if (!/^https?:\/\//i.test(url)) return toast('Ссылка должна начинаться с http(s)://');
   const yt = parseYouTube(url);
-  if (mode === 'watch' && (yt || isDirectVideo(url))) {
+  if ((mode === 'watch' || mode === 'queue') && (yt || isDirectVideo(url))) {
     const source = yt ? { kind: 'youtube', videoId: yt } : { kind: 'url', url, title: decodeURIComponent(url.split('/').pop().split('?')[0]).slice(0, 120) };
-    send({ t: 'source', source });
+    if (mode === 'queue') queueAdd(source); else playNow(source);
     $('url-input').value = '';
-    closeSheet();
+    if (mode === 'watch') closeSheet();
     return;
   }
   try {
@@ -1224,10 +1322,194 @@ $('btn-tg-send').onclick = async () => {
 };
 
 $('file-input').addEventListener('click', suppressAutoPip);
+// Несколько файлов — по очереди, в «человеческом» порядке имён: «Серия 2» раньше «Серия 10»
+const byName = new Intl.Collator('ru', { numeric: true, sensitivity: 'base' }).compare;
+let uploadChain = Promise.resolve();
 $('file-input').onchange = (e) => {
-  const file = e.target.files[0];
+  const files = [...e.target.files].sort((a, b) => byName(a.name, b.name));
   e.target.value = '';
-  if (file) uploadFile(file);
+  if (!files.length) return;
+  if (files.length > 1) toast(`Загружаю ${files.length} файла(ов) по очереди`, 3500);
+  for (const f of files) uploadChain = uploadChain.then(() => uploadFile(f)).catch(() => {});
+};
+
+/* ---------------- поиск по YouTube ---------------- */
+const ytPanel = $('yt-panel');
+const ytInput = $('yt-q');
+let ytToken = 0;
+let ytTimer = null;
+let ytListItems = [];
+
+function openYt() {
+  ytPanel.hidden = false;
+  // «назад» на Android/iOS закрывает панель, а не уходит из комнаты
+  history.pushState({ ytPanel: true }, '', location.pathname);
+  let last = '';
+  try { last = sessionStorage.getItem('vmeste.ytq') || ''; } catch {}
+  if (!ytInput.value && last) { ytInput.value = last; runYt(last); }
+  setTimeout(() => ytInput.focus(), 50);
+}
+function hideYt() { ytPanel.hidden = true; ytInput.blur(); }
+function closeYt() {
+  if (ytPanel.hidden) return;
+  if (history.state?.ytPanel) history.back(); else hideYt();
+}
+window.addEventListener('popstate', () => { if (!ytPanel.hidden) hideYt(); });
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !ytPanel.hidden) closeYt(); });
+$('btn-yt').onclick = openYt;
+// «Ссылка» раскрывает поле ввода прямо в листе
+$('btn-link').onclick = () => {
+  const f = $('url-form');
+  f.hidden = !f.hidden;
+  if (!f.hidden) setTimeout(() => $('url-input').focus(), 50);
+};
+$('yt-close').onclick = closeYt;
+
+ytInput.addEventListener('input', () => {
+  clearTimeout(ytTimer);
+  ytTimer = setTimeout(() => runYt(ytInput.value), 500);
+});
+$('yt-form').onsubmit = (e) => {
+  e.preventDefault();
+  clearTimeout(ytTimer);
+  ytInput.blur();
+  runYt(ytInput.value);
+};
+
+function ytListUrl(raw) {
+  try {
+    const u = new URL(raw);
+    const host = u.hostname.replace(/^(www|m|music)\./, '');
+    if (host !== 'youtube.com' && host !== 'youtu.be') return false;
+    return u.searchParams.has('list') || /^\/(playlist|@|channel\/|c\/|user\/)/.test(u.pathname);
+  } catch { return false; }
+}
+
+function ytStatus(text) { $('yt-status').textContent = text || ''; }
+
+function ytSkeletons() {
+  const box = $('yt-results');
+  box.innerHTML = '';
+  for (let i = 0; i < 6; i++) {
+    const c = el('div', 'yt-card skel');
+    c.appendChild(el('div', 'yt-thumb'));
+    const info = el('div', 'yt-info');
+    info.appendChild(el('div', 'skel-line'));
+    info.appendChild(el('div', 'skel-line short'));
+    c.appendChild(info);
+    box.appendChild(c);
+  }
+}
+
+function ytDuration(d) {
+  if (typeof d === 'number' && d > 0) return fmt(d);
+  if (typeof d === 'string' && d.trim()) return d.trim().slice(0, 10);
+  return '';
+}
+
+function ytSource(it) { return { kind: 'youtube', videoId: it.videoId, title: String(it.title || '').slice(0, 200) }; }
+
+function ytCard(it) {
+  const c = el('div', 'yt-card');
+  const th = el('div', 'yt-thumb');
+  const img = el('img');
+  img.loading = 'lazy';
+  img.referrerPolicy = 'no-referrer';
+  img.alt = '';
+  img.src = /^https:\/\/i\d?\.ytimg\.com\//.test(it.thumb || '') ? it.thumb : ytThumb(it.videoId);
+  th.appendChild(img);
+  if (it.live) th.appendChild(el('span', 'yt-badge live', 'LIVE'));
+  else if (ytDuration(it.duration)) th.appendChild(el('span', 'yt-badge', ytDuration(it.duration)));
+  c.appendChild(th);
+  const info = el('div', 'yt-info');
+  info.appendChild(el('div', 'yt-title', it.title || 'Видео YouTube'));
+  if (it.channel) info.appendChild(el('div', 'yt-ch', it.channel));
+  const acts = el('div', 'yt-acts');
+  const watch = el('button', 'btn primary small', 'Смотреть');
+  watch.type = 'button';
+  watch.onclick = () => {
+    playNow(ytSource(it));
+    closeYt();
+    closeSheet();
+  };
+  const add = el('button', 'btn small', '+ В очередь');
+  add.type = 'button';
+  add.onclick = () => queueAdd(ytSource(it));
+  acts.append(watch, add);
+  info.appendChild(acts);
+  c.appendChild(info);
+  return c;
+}
+
+function ytRender(items) {
+  const box = $('yt-results');
+  box.innerHTML = '';
+  const ok = (items || []).filter((it) => YT_ID.test(it?.videoId || ''));
+  for (const it of ok) box.appendChild(ytCard(it));
+  ytStatus(ok.length ? '' : 'Ничего не нашлось');
+  return ok;
+}
+
+function ytError(e) {
+  if (e.status === 429) return 'Слишком много запросов — подожди немного';
+  if (e.status === 502) return e.data?.error || 'YouTube не ответил, попробуй ещё раз';
+  return e.data?.error || e.message || 'Не получилось';
+}
+
+async function runYt(raw) {
+  const q = String(raw || '').trim();
+  const token = ++ytToken;
+  $('yt-list-head').hidden = true;
+  ytListItems = [];
+  try { sessionStorage.setItem('vmeste.ytq', q); } catch {}
+  if (!q) { $('yt-results').innerHTML = ''; ytStatus(''); return; }
+
+  if (/^https?:\/\//i.test(q)) {
+    if (ytListUrl(q)) {
+      ytSkeletons();
+      ytStatus('');
+      try {
+        const r = await api('GET', `/api/yt/list?url=${encodeURIComponent(q)}`);
+        if (token !== ytToken) return;
+        ytListItems = ytRender(r.items);
+        if (ytListItems.length) {
+          $('yt-list-title').textContent = r.title || 'Плейлист';
+          $('yt-add-all').textContent = `Всё в очередь (${ytListItems.length})`;
+          $('yt-list-head').hidden = false;
+        }
+      } catch (e) {
+        if (token !== ytToken) return;
+        $('yt-results').innerHTML = '';
+        ytStatus(ytError(e));
+      }
+      return;
+    }
+    const id = parseYouTube(q);
+    if (id) { ytRender([{ videoId: id, title: 'Видео по ссылке' }]); return; }
+    $('yt-results').innerHTML = '';
+    ytStatus('Это не ссылка YouTube — вставь её в поле ссылки в списке «Что смотрим?»');
+    return;
+  }
+
+  ytSkeletons();
+  ytStatus('');
+  try {
+    const r = await api('GET', `/api/yt/search?q=${encodeURIComponent(q)}`);
+    if (token !== ytToken) return;
+    ytRender(r.items);
+  } catch (e) {
+    if (token !== ytToken) return;
+    $('yt-results').innerHTML = '';
+    ytStatus(ytError(e));
+  }
+}
+
+$('yt-add-all').onclick = () => {
+  if (!ytListItems.length) return;
+  const sources = ytListItems.map(ytSource);
+  if (!send({ t: 'queue', op: 'addMany', sources })) return toast('Нет связи, пробую переподключиться…');
+  toast(`В очередь добавлено: ${sources.length}`);
+  closeYt();
 };
 
 let wakeLock = null;
