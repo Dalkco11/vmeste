@@ -211,3 +211,15 @@ semver, затем build).
   Иначе `400 {error}`.
 - Таймаут yt-dlp 25 с, не больше 2 одновременно (остальные ждут, очередь ≤ 10), кэш 10 минут, до 10 запросов в минуту
   с IP (за nginx берётся `X-Real-IP`) → `429`. Сбой → `502 {error:'Поиск YouTube не ответил, попробуй ещё раз'}`.
+
+## iOS: IPA с нашего сервера
+
+Тот же опрос релизов и тот же механизм зеркала, что у Android, но для `Vmeste-<X.Y.Z>-<build>.ipa` → `DATA_DIR/ipa/`
+(проверка размера, `.part` → rename, 2 новейших, ≤ 200 МБ, по одному, метаданные в `DATA_DIR/ipa/latest.json`,
+остатки `.part` чистятся при старте). Причина: Safari получал битый IPA с GitHub.
+
+- `GET /dl/ios/<имя>.ipa` — файл (`application/octet-stream`, `Content-Disposition: attachment`, `Range`,
+  `Cache-Control: public, max-age=86400`); `GET /dl/ios/latest.ipa` → `302` на новейший. Отдаются только полностью
+  скачанные файлы.
+- В `/sidestore.json` `downloadURL` версии = `{PUBLIC_URL}/dl/ios/<имя>.ipa`, если она уже в зеркале; старые, не
+  зеркалированные версии сохраняют ссылку GitHub. То же для `downloadURL` в `GET /api/app/ios`.

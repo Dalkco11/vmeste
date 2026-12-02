@@ -78,7 +78,9 @@ const warn = (...a) => console.warn(new Date().toISOString().slice(11, 19), ...a
 
 fs.mkdirSync(MEDIA_DIR, { recursive: true });
 const APK_DIR = path.join(DATA_DIR, 'apk');
+const IPA_DIR = path.join(DATA_DIR, 'ipa');
 fs.mkdirSync(APK_DIR, { recursive: true });
+fs.mkdirSync(IPA_DIR, { recursive: true });
 fs.mkdirSync(TMP_DIR, { recursive: true });
 
 // ---------------------------------------------------------------- rooms
@@ -789,50 +791,58 @@ function parseApks(list) {
   return out.sort(cmpVer);
 }
 
-// ---- зеркало APK: DATA_DIR/apk, отдаём только полностью скачанные и проверенные по размеру
-const APK_MAX = 200 * 1024 * 1024;
-const APK_LATEST_FILE = path.join(APK_DIR, 'latest.json');
-/** [{name, version, buildVersion, date, size, notes}], новые первыми */
-let apkMirrored = [];
-{
-  const c = readJsonFile(APK_LATEST_FILE);
+// ---- зеркала APK/IPA: DATA_DIR/apk, DATA_DIR/ipa; отдаём только полностью скачанные и проверенные по размеру
+const MIRROR_MAX = 200 * 1024 * 1024;
+function makeMirror(label, dir, re, wanted) {
+  const latestFile = path.join(dir, 'latest.json');
+  /** files: [{name, version, buildVersion, date, size, notes}], новые первыми */
+  const mir = { files: [], busy: false, re, dir };
+  const c = readJsonFile(latestFile);
   for (const x of Array.isArray(c?.files) ? c.files : []) {
-    if (!x || !APK_RE.test(String(x.name))) continue;
-    try { if (fs.statSync(path.join(APK_DIR, x.name)).size === x.size) apkMirrored.push(x); } catch {}
+    if (!x || !re.test(String(x.name))) continue;
+    try { if (fs.statSync(path.join(dir, x.name)).size === x.size) mir.files.push(x); } catch {}
   }
-  apkMirrored.sort(cmpVer);
-  for (const n of fs.readdirSync(APK_DIR)) if (n.endsWith('.part')) fs.rmSync(path.join(APK_DIR, n), { force: true });
+  mir.files.sort(cmpVer);
+  for (const n of fs.readdirSync(dir)) if (n.endsWith('.part')) fs.rmSync(path.join(dir, n), { force: true });
+  mir.run = async () => {
+    const want = wanted();
+    if (mir.busy || !want || !(want.size > 0) || want.size > MIRROR_MAX || mir.files.some((x) => x.name === want.name)) return;
+    if (mir.files[0] && cmpVer(mir.files[0], want) < 0) return; // зеркало уже новее
+    mir.busy = true;
+    const dest = path.join(dir, want.name), part = dest + '.part';
+    try {
+      log(`${label}: mirroring ${want.name}`);
+      const r = await fetch(want.downloadURL, { redirect: 'follow', headers: { 'User-Agent': 'vmeste-server' }, signal: AbortSignal.timeout(10 * 60 * 1000) });
+      if (!r.ok || !r.body) throw new Error(`HTTP ${r.status}`);
+      let got = 0;
+      const counter = new Transform({
+        transform(chunk, _e, cb) { got += chunk.length; cb(got > want.size || got > MIRROR_MAX ? new Error('too big') : null, chunk); },
+      });
+      await pipeline(Readable.fromWeb(r.body), counter, fs.createWriteStream(part));
+      if (got !== want.size) throw new Error(`size mismatch ${got} != ${want.size}`);
+      await fsp.rename(part, dest);
+      const { downloadURL, ...meta } = want;
+      mir.files = [meta, ...mir.files.filter((x) => x.name !== want.name)].sort(cmpVer);
+      const drop = mir.files.splice(2);
+      await fsp.writeFile(latestFile + '.tmp', JSON.stringify({ version: 1, files: mir.files }));
+      await fsp.rename(latestFile + '.tmp', latestFile);
+      for (const x of drop) await fsp.rm(path.join(dir, x.name), { force: true });
+      log(`${label}: mirrored ${want.name} (${(got / 1048576).toFixed(1)} MB)`);
+    } catch (e) {
+      fsp.rm(part, { force: true }).catch(() => {});
+      warn(`${label} mirror failed:`, e.message);
+    } finally { mir.busy = false; }
+  };
+  return mir;
 }
-let apkBusy = false;
-async function mirrorApk() {
-  const want = ssApks[0];
-  if (apkBusy || !want || want.size > APK_MAX || apkMirrored.some((x) => x.name === want.name)) return;
-  if (apkMirrored[0] && cmpVer(apkMirrored[0], want) < 0) return; // зеркало уже новее
-  apkBusy = true;
-  const dest = path.join(APK_DIR, want.name), part = dest + '.part';
-  try {
-    log(`apk: mirroring ${want.name}`);
-    const r = await fetch(want.downloadURL, { redirect: 'follow', headers: { 'User-Agent': 'vmeste-server' }, signal: AbortSignal.timeout(10 * 60 * 1000) });
-    if (!r.ok || !r.body) throw new Error(`HTTP ${r.status}`);
-    let got = 0;
-    const counter = new Transform({
-      transform(chunk, _e, cb) { got += chunk.length; cb(got > want.size || got > APK_MAX ? new Error('too big') : null, chunk); },
-    });
-    await pipeline(Readable.fromWeb(r.body), counter, fs.createWriteStream(part));
-    if (got !== want.size) throw new Error(`size mismatch ${got} != ${want.size}`);
-    await fsp.rename(part, dest);
-    const { downloadURL, ...meta } = want;
-    apkMirrored = [meta, ...apkMirrored.filter((x) => x.name !== want.name)].sort(cmpVer);
-    const drop = apkMirrored.splice(2);
-    await fsp.writeFile(APK_LATEST_FILE + '.tmp', JSON.stringify({ version: 1, files: apkMirrored }));
-    await fsp.rename(APK_LATEST_FILE + '.tmp', APK_LATEST_FILE);
-    for (const x of drop) await fsp.rm(path.join(APK_DIR, x.name), { force: true });
-    log(`apk: mirrored ${want.name} (${(got / 1048576).toFixed(1)} MB)`);
-  } catch (e) {
-    fsp.rm(part, { force: true }).catch(() => {});
-    warn('apk mirror failed:', e.message);
-  } finally { apkBusy = false; }
-}
+const ipaName = (v) => `Vmeste-${v.version}-${v.buildVersion}.ipa`;
+const apkMirror = makeMirror('apk', APK_DIR, APK_RE, () => ssApks[0]);
+const ipaMirror = makeMirror('ipa', IPA_DIR, IPA_RE, () => {
+  const v = ssVersions[0];
+  return v && { name: ipaName(v), version: v.version, buildVersion: v.buildVersion, date: v.date, size: v.size, notes: v.localizedDescription, downloadURL: v.downloadURL };
+});
+// URL для SideStore/приложения: наше зеркало, если файл уже скачан, иначе GitHub
+const iosUrl = (v) => (ipaMirror.files.some((x) => x.name === ipaName(v)) ? `${PUBLIC_URL}/dl/ios/${ipaName(v)}` : v.downloadURL);
 
 let ssWarnedAt = 0;
 async function refreshSidestore() {
@@ -855,7 +865,7 @@ async function refreshSidestore() {
     // разовый сбой сети не должен задерживать релиз на 10 минут
     setTimeout(() => refreshSidestore().catch(() => {}), 60 * 1000).unref?.();
   }
-  await mirrorApk();
+  await Promise.all([ipaMirror.run(), apkMirror.run()]);
 }
 const ssTimer = setInterval(refreshSidestore, 10 * 60 * 1000);
 ssTimer.unref();
@@ -863,23 +873,23 @@ ssTimer.unref();
 // ---- /api/app/android, /dl/android/*, /android
 const fmtMb = (n) => (n / 1048576).toFixed(1).replace('.', ',') + ' МБ';
 function androidInfo() {
-  const v = apkMirrored[0];
+  const v = apkMirror.files[0];
   return v ? { version: v.version, build: Number(v.buildVersion), size: v.size, date: v.date, notes: v.notes, url: `${PUBLIC_URL}/dl/android/${v.name}` } : { version: null };
 }
-async function handleDlAndroid(req, res, name) {
-  if (name === 'latest.apk') {
-    const v = apkMirrored[0];
+async function handleDl(req, res, mir, urlDir, name, latestName) {
+  if (name === latestName) {
+    const v = mir.files[0];
     if (!v) { res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('Not found'); }
-    res.writeHead(302, { Location: `/dl/android/${v.name}`, 'Cache-Control': 'no-cache' });
+    res.writeHead(302, { Location: `/dl/${urlDir}/${v.name}`, 'Cache-Control': 'no-cache' });
     return res.end();
   }
-  if (APK_RE.test(name) && apkMirrored.some((x) => x.name === name) &&
-    await serveFile(req, res, path.join(APK_DIR, name), { cache: 'public, max-age=86400', headers: { 'Content-Disposition': `attachment; filename="${name}"` } })) return;
+  if (mir.re.test(name) && mir.files.some((x) => x.name === name) &&
+    await serveFile(req, res, path.join(mir.dir, name), { cache: 'public, max-age=86400', headers: { 'Content-Disposition': `attachment; filename="${name}"` } })) return;
   res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
   res.end('Not found');
 }
 function handleAndroidPage(req, res) {
-  const v = apkMirrored[0];
+  const v = apkMirror.files[0];
   const main = v ? `<h1>Вместе для Android</h1>
 <p class="ver">Версия ${v.version} · ${fmtMb(v.size)}</p>
 <a class="btn" href="/dl/android/latest.apk">Скачать APK</a>
@@ -936,7 +946,7 @@ function sidestoreSource() {
           NSPhotoLibraryUsageDescription: 'Чтобы выбрать видео из галереи и загрузить его для совместного просмотра',
         },
       },
-      versions: ssVersions,
+      versions: ssVersions.map((v) => ({ ...v, downloadURL: iosUrl(v) })),
     }],
     news: [],
   };
@@ -1810,6 +1820,7 @@ const MIME = {
   '.ico': 'image/x-icon',
   '.mp4': 'video/mp4',
   '.apk': 'application/vnd.android.package-archive',
+  '.ipa': 'application/octet-stream',
   '.webm': 'video/webm',
   '.m4a': 'audio/mp4',
   '.mp3': 'audio/mpeg',
@@ -2032,13 +2043,14 @@ const server = http.createServer(async (req, res) => {
       return res.end('Not found');
     }
     if ((req.method === 'GET' || req.method === 'HEAD') && p === '/sidestore.json') return sendPublicJson(req, res, sidestoreSource());
-    if ((req.method === 'GET' || req.method === 'HEAD') && (m = /^\/dl\/android\/([^/]+)$/.exec(p))) return await handleDlAndroid(req, res, m[1]);
+    if ((req.method === 'GET' || req.method === 'HEAD') && (m = /^\/dl\/android\/([^/]+)$/.exec(p))) return await handleDl(req, res, apkMirror, 'android', m[1], 'latest.apk');
+    if ((req.method === 'GET' || req.method === 'HEAD') && (m = /^\/dl\/ios\/([^/]+)$/.exec(p))) return await handleDl(req, res, ipaMirror, 'ios', m[1], 'latest.ipa');
     if ((req.method === 'GET' || req.method === 'HEAD') && p === '/android') return handleAndroidPage(req, res);
     if (req.method === 'GET' && (p === '/api/yt/search' || p === '/api/yt/list')) return await handleYt(req, res, p, url);
     if (req.method === 'GET' && p === '/api/app/android') return sendJson(res, 200, androidInfo());
     if (req.method === 'GET' && p === '/api/app/ios') {
       const v = ssVersions[0];
-      return sendJson(res, 200, v ? { version: v.version, build: Number(v.buildVersion), date: v.date, notes: v.localizedDescription, downloadURL: v.downloadURL } : { version: null });
+      return sendJson(res, 200, v ? { version: v.version, build: Number(v.buildVersion), date: v.date, notes: v.localizedDescription, downloadURL: iosUrl(v) } : { version: null });
     }
     if ((req.method === 'GET' && p === '/api/tg/info') || (req.method === 'POST' && p === '/api/tg/room-link')) return await handleTg(req, res, p);
     return await handleStatic(req, res, p);
