@@ -117,6 +117,6 @@ jobs:
         with:
           files: ${{ needs.build.outputs.apk }}
           fail_on_unmatched_files: true
-          generate_release_notes: true
+          generate_release_notes: false
           draft: false
           prerelease: false
