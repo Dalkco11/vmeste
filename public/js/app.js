@@ -606,6 +606,7 @@ $('cover').addEventListener('click', () => {
   else poke();
 });
 $('controls').addEventListener('pointerdown', poke);
+$('stage-top').addEventListener('pointerdown', poke);
 
 // Двойное касание по краям видео — ±10 секунд
 let lastCoverTap = 0;
@@ -826,11 +827,21 @@ setInterval(() => {
 }, 3000);
 
 /* ---------------- всплывающие реакции ---------------- */
-for (const b of $('react-bar').querySelectorAll('button')) {
+const reactPop = $('react-bar');
+for (const b of reactPop.querySelectorAll('button')) {
   b.onclick = () => {
     send({ t: 'reaction', emoji: b.dataset.emoji });
   };
 }
+// 🎉 у поля ввода открывает реакции; закрываются касанием мимо (можно отправить несколько подряд)
+$('btn-react').onclick = (e) => {
+  e.stopPropagation();
+  reactPop.hidden = !reactPop.hidden;
+  if (!reactPop.hidden) $('emoji-panel').hidden = true;
+};
+document.addEventListener('pointerdown', (e) => {
+  if (!reactPop.hidden && !e.target.closest('#react-bar, #btn-react')) reactPop.hidden = true;
+});
 function floatReaction(emoji, name) {
   const f = el('div', 'floater', emoji);
   if (name) f.appendChild(el('small', null, name));
@@ -1123,7 +1134,7 @@ panel.addEventListener('click', (e) => {
 });
 $('btn-emoji').onclick = () => {
   panel.hidden = !panel.hidden;
-  if (!panel.hidden) { $('msg-input').blur(); scrollChat(); }
+  if (!panel.hidden) { reactPop.hidden = true; $('msg-input').blur(); scrollChat(); }
 };
 $('msg-input').addEventListener('focus', () => { panel.hidden = true; setTimeout(() => scrollChat(), 300); });
 

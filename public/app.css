@@ -96,10 +96,6 @@ h2 { font-size: 18px; margin: 0 0 8px; }
 
 /* ---------- Комната ---------- */
 #room { display: flex; flex-direction: column; }
-.room-head { display: flex; align-items: center; gap: 6px; padding: 6px 8px; flex: none; min-width: 0; }
-.room-title { flex: 1; min-width: 0; }
-.now-title { font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.room-sub { font-size: 12px; color: var(--muted); display: flex; align-items: center; gap: 6px; font-family: ui-monospace, Menlo, monospace; }
 .conn-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--warn); }
 .conn-dot.on { background: var(--ok); }
 .conn-dot.off { background: var(--bad); }
@@ -145,14 +141,6 @@ h2 { font-size: 18px; margin: 0 0 8px; }
   transition: opacity .25s; opacity: 1;
 }
 .stage.idle .controls { opacity: 0; pointer-events: none; }
-.stage-clear {
-  position: absolute; z-index: 4; top: calc(8px + var(--safe-t, 0px)); right: calc(8px + var(--safe-r, 0px));
-  width: 36px; height: 36px; border-radius: 50%; border: 0; display: grid; place-items: center;
-  background: rgba(0,0,0,.55); color: #fff; transition: opacity .25s;
-}
-.stage-clear svg { width: 18px; height: 18px; }
-.stage.idle .stage-clear { opacity: 0; pointer-events: none; }
-body:not(.immersive) .stage-clear { top: 8px; right: 8px; }
 .ctrl-row { display: flex; align-items: center; gap: 4px; }
 .time { font-size: 12px; font-variant-numeric: tabular-nums; min-width: 38px; text-align: center; color: #ddd; }
 .seek { flex: 1; min-width: 40px; accent-color: var(--accent); height: 28px; background: transparent; }
@@ -170,18 +158,6 @@ body:not(.immersive) .stage-clear { top: 8px; right: 8px; }
   100% { transform: translateY(-220px) scale(1); opacity: 0; }
 }
 
-.toolbar { display: flex; align-items: center; gap: 6px; padding: 8px; border-bottom: 1px solid var(--line); flex: none; overflow-x: auto; scrollbar-width: none; }
-.toolbar::-webkit-scrollbar { display: none; }
-.tool {
-  display: flex; flex-direction: column; align-items: center; gap: 2px; flex: none;
-  font-size: 11px; color: var(--muted); border: 0; background: var(--bg-2); border-radius: 12px; padding: 6px 10px; min-width: 58px;
-}
-.tool span { font-size: 18px; }
-.tool.on { background: var(--bg-3); color: var(--text); box-shadow: inset 0 0 0 1px var(--accent); }
-.tool.off-mic { box-shadow: inset 0 0 0 1px var(--bad); }
-.react-bar { display: flex; margin-left: auto; gap: 2px; flex: none; }
-.react-bar button { border: 0; background: transparent; font-size: 22px; width: 38px; height: 44px; padding: 0; border-radius: 10px; }
-.react-bar button:active { background: var(--bg-3); transform: scale(1.2); }
 
 .chat { flex: 1; overflow-y: auto; padding: 8px 10px; min-height: 0; -webkit-overflow-scrolling: touch; }
 .messages { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
@@ -302,7 +278,6 @@ body:not(.immersive) .stage-clear { top: 8px; right: 8px; }
 
 /* ---------- Полноэкранный / ландшафтный режим ---------- */
 body.immersive #room { padding: 0; background: #000; }
-body.immersive .room-head, body.immersive .toolbar { display: none; }
 body.immersive .stage { position: fixed; inset: 0; max-height: none; aspect-ratio: auto; height: var(--app-h); z-index: 1; }
 body.immersive .controls { padding-left: calc(8px + var(--safe-l)); padding-right: calc(8px + var(--safe-r)); padding-bottom: calc(4px + var(--safe-b)); }
 body.immersive .chat {
@@ -317,31 +292,29 @@ body.immersive .composer { display: none; position: fixed; z-index: 11; right: c
 body.immersive.chat-open .composer { display: flex; }
 body.immersive.chat-open .chat { pointer-events: auto; }
 body.immersive.chat-open .msg.old { display: block; }
-body.immersive .chat-toggle {
-  display: grid; place-items: center; position: fixed; z-index: 12; top: calc(10px + var(--safe-t)); right: calc(10px + var(--safe-r));
-  width: 42px; height: 42px; border-radius: 50%; border: 0; background: rgba(0,0,0,.5); font-size: 20px;
-}
+body.immersive .chat-toggle { display: grid; font-size: 18px; }
+body.immersive .stage-top { padding-top: calc(8px + var(--safe-t)); }
 body.immersive .reacts, body.immersive .new-msgs, body.immersive .reply-bar { display: none; }
 body.immersive .emoji-panel { position: fixed; z-index: 11; right: calc(6px + var(--safe-r)); bottom: calc(60px + var(--safe-b)); width: min(360px, 60vw); max-height: 40vh; border-radius: 14px; border: 1px solid var(--line); }
 body.immersive:not(.chat-open) .emoji-panel { display: none; }
 body.immersive .progress-strip {
-  position: fixed; z-index: 9; top: calc(8px + var(--safe-t)); left: calc(8px + var(--safe-l)); width: min(340px, 55vw);
+  position: fixed; z-index: 9; top: calc(58px + var(--safe-t)); left: calc(8px + var(--safe-l)); width: min(340px, 55vw);
   background: rgba(10,6,20,.78); border: 0; border-radius: 12px; pointer-events: none;
 }
 
 @media (min-width: 900px) {
-  #room { display: grid; grid-template-columns: 1fr 360px; grid-template-rows: auto auto auto 1fr auto; }
-  .room-head { grid-column: 1 / -1; }
-  .stage { grid-column: 1; grid-row: 2 / 6; max-height: none; height: 100%; aspect-ratio: auto; }
-  .toolbar { grid-column: 2; grid-row: 2; }
-  .progress-strip { grid-column: 2; grid-row: 3; }
-  .chat { grid-column: 2; grid-row: 4; }
+  #room { display: grid; grid-template-columns: 1fr 360px; grid-template-rows: auto 1fr auto auto auto; }
+  .stage { grid-column: 1; grid-row: 1 / -1; max-height: none; height: 100%; aspect-ratio: auto; }
+  .progress-strip { grid-column: 2; grid-row: 1; }
+  .chat { grid-column: 2; grid-row: 2; }
+  .emoji-panel { grid-column: 2; grid-row: 3; }
+  .reply-bar { grid-column: 2; grid-row: 4; }
   .composer { grid-column: 2; grid-row: 5; }
 }
 
 /* Android: приложение в окне «картинка в картинке» — показываем только видео */
-body.native-pip .room-head, body.native-pip .toolbar, body.native-pip .chat, body.native-pip .composer,
-body.native-pip .chat-toggle, body.native-pip .controls, body.native-pip .stage-clear,
+body.native-pip .stage-top, body.native-pip .chat, body.native-pip .composer,
+body.native-pip .chat-toggle, body.native-pip .controls,
 body.native-pip #progress-strip, body.native-pip .emoji-panel, body.native-pip .reply-bar,
 body.native-pip .toasts, body.native-pip .sync-badge { display: none !important; }
 body.native-pip #room { padding: 0; background: #000; }
@@ -350,3 +323,40 @@ body.native-pip .stage { position: fixed; inset: 0; max-height: none; height: 10
 .recent li button > div { min-width: 0; flex: 1; }
 .recent li .recent-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .recent li button > span { flex: none; margin-left: 10px; }
+
+
+/* ---------- Кнопки поверх видео (вместо шапки) ---------- */
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.stage-top {
+  position: absolute; z-index: 4; top: 0; left: 0; right: 0; display: flex; align-items: center; gap: 6px;
+  padding: 8px calc(8px + var(--safe-r)) 20px calc(8px + var(--safe-l));
+  background: linear-gradient(rgba(0,0,0,.62), rgba(0,0,0,0)); transition: opacity .25s;
+}
+.stage.idle .stage-top { opacity: 0; pointer-events: none; }
+.top-spacer { flex: 1; }
+.stage-top .chat-toggle { display: none; }
+body.immersive .stage-top .chat-toggle { display: grid; }
+.ov-btn {
+  flex: none; width: 36px; height: 36px; padding: 0; border: 0; border-radius: 50%; display: grid; place-items: center;
+  background: rgba(0,0,0,.42); color: #fff; -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px);
+}
+.ov-btn svg { width: 20px; height: 20px; }
+.ov-btn:active { transform: scale(.94); }
+.ov-btn.dim { color: rgba(255,255,255,.6); }
+.ov-pill { width: auto; display: flex; align-items: center; gap: 6px; padding: 0 12px; border-radius: 18px; font-size: 14px; }
+.ov-pill b { font-weight: 600; }
+.top-members { display: flex; align-items: center; gap: 10px; margin-left: 2px; }
+.stage-top .avatar { width: 28px; height: 28px; font-size: 12px; border-color: rgba(0,0,0,.45); }
+.stage-top .members .avatar:first-child { margin-left: 0; }
+.stage-top .conn-dot { box-shadow: 0 0 0 2px rgba(0,0,0,.45); }
+
+/* реакции на видео — всплывашка над полем ввода */
+.composer { position: relative; }
+.react-pop {
+  position: absolute; z-index: 15; left: 10px; bottom: calc(100% + 6px); display: flex; gap: 2px; padding: 4px 6px;
+  background: var(--bg-2); border: 1px solid var(--line); border-radius: 26px; box-shadow: 0 8px 28px rgba(0,0,0,.45);
+  animation: popin .15s ease-out;
+}
+@keyframes popin { from { transform: translateY(6px) scale(.95); opacity: 0; } }
+.react-pop button { width: 44px; height: 44px; padding: 0; border: 0; border-radius: 50%; background: transparent; font-size: 26px; }
+.react-pop button:active { transform: scale(1.25); background: var(--bg-3); }
