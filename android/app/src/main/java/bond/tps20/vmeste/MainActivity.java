@@ -28,9 +28,31 @@ public class MainActivity extends BridgeActivity {
     private OnBackPressedCallback exitFullscreenOnBack;
     private boolean wasPip = false;
 
+    /**
+     * «Поделиться» из YouTube и других приложений приходит как ACTION_SEND с текстом,
+     * где есть ссылка. Превращаем его в vmeste://share?url=…, чтобы @capacitor/app отдал
+     * его странице как обычный deep link (getLaunchUrl при запуске, appUrlOpen когда открыто).
+     */
+    private static Intent shareToDeepLink(Intent intent) {
+        if (intent == null || !Intent.ACTION_SEND.equals(intent.getAction())) return intent;
+        String text = intent.getStringExtra(Intent.EXTRA_TEXT);
+        if (text == null) return intent;
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("https?://\\S+").matcher(text);
+        if (!m.find()) return intent;
+        return new Intent(Intent.ACTION_VIEW, Uri.parse("vmeste://share?url=" + Uri.encode(m.group())));
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        Intent converted = shareToDeepLink(intent);
+        setIntent(converted);
+        super.onNewIntent(converted);
+    }
+
     @Override
     public void onCreate(Bundle savedInstanceState) {
         registerPlugin(PipPlugin.class);
+        setIntent(shareToDeepLink(getIntent()));
         super.onCreate(savedInstanceState);
         exitFullscreenOnBack = new OnBackPressedCallback(false) {
             @Override

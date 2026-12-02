@@ -366,6 +366,7 @@ function onMessage(m) {
       identityResetDone = false;
       // ключ устройства привязывается при join — подписки обновляем только после welcome
       syncPushSubscription();
+      if (pendingShare) setTimeout(flushShared, 300); // ссылка из «Поделиться» ждала входа в комнату
       break;
     }
     case 'pong': clock.add(m.c, m.s); break;
@@ -1350,6 +1351,21 @@ function openYt() {
   setTimeout(() => ytInput.focus(), 50);
 }
 function hideYt() { ytPanel.hidden = true; ytInput.blur(); }
+
+// В приложении: настоящий YouTube со своим аккаунтом, оттуда «Поделиться» → «Вместе»
+if (native) {
+  $('yt-app').hidden = false;
+  $('yt-app-hint').textContent = platform === 'android'
+    ? 'Выбери видео в YouTube → «Поделиться» → «Вместе». Оно встанет сюда (или в очередь).'
+    : 'Выбери видео в YouTube → «Поделиться» → команда «Вместе». Оно встанет сюда (или в очередь).';
+}
+$('btn-open-yt-app').onclick = () => {
+  const url = platform === 'ios' ? 'youtube://' : 'https://www.youtube.com/';
+  suppressAutoPip();
+  const launcher = window.Capacitor?.Plugins?.AppLauncher;
+  if (launcher?.openUrl) launcher.openUrl({ url }).catch(() => { location.href = 'https://www.youtube.com/'; });
+  else location.href = url;
+};
 function closeYt() {
   if (ytPanel.hidden) return;
   if (history.state?.ytPanel) history.back(); else hideYt();
@@ -1706,9 +1722,36 @@ function openDeepLink(raw) {
   if (!raw) return;
   let u;
   try { u = new URL(raw); } catch { return; }
-  if (u.protocol !== 'vmeste:' || u.host !== 'r') return;
+  if (u.protocol !== 'vmeste:') return;
+  if (u.host === 'share') {
+    const link = u.searchParams.get('url') || '';
+    if (/^https?:\/\//i.test(link) && link.length <= 2048) receiveShared(link);
+    return;
+  }
+  if (u.host !== 'r') return;
   const code = u.pathname.replace(/^\/+|\/+$/g, '').toLowerCase();
   if (ROOM_RE.test(code)) go(`/r/${code}`);
+}
+
+// «Поделиться» из YouTube и др. → в текущую комнату (или в последнюю недавнюю): играет что-то — в очередь
+let pendingShare = null;
+function receiveShared(link) {
+  pendingShare = link;
+  if (room?.you) return flushShared();
+  const last = recents()[0]?.code;
+  if (!room && last) go(`/r/${last}`);
+  else if (!room) toast('Открой комнату — и видео встанет туда', 5000);
+}
+function flushShared() {
+  const link = pendingShare;
+  pendingShare = null;
+  if (!link || !room) return;
+  const yt = parseYouTube(link);
+  if (yt) return queueAdd({ kind: 'youtube', videoId: yt });
+  if (isDirectVideo(link)) return queueAdd({ kind: 'url', url: link, title: decodeURIComponent(link.split('/').pop().split('?')[0]).slice(0, 120) });
+  api('POST', '/api/fetch', { room: room.code, clientId, url: link })
+    .then(() => toast('Сервер скачивает видео — оно появится в комнате'))
+    .catch((e) => toast(e.status === 429 ? 'Сервер уже скачивает другое видео, пришли позже' : e.message, 4000));
 }
 
 let latestApp = null;

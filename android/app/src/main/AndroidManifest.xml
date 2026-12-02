@@ -32,6 +32,13 @@
                 <data android:scheme="vmeste" />
             </intent-filter>
 
+            <!-- «Поделиться» → «Вместе» (ссылка из YouTube и других приложений) -->
+            <intent-filter android:label="Смотреть вместе">
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+
         </activity>
 
         <provider

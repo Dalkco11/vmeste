@@ -462,3 +462,6 @@ body.kb .composer { padding-bottom: 6px; padding-top: 6px; }
 .src-name { font-weight: 700; font-size: 16px; }
 .src-sub { font-size: 12px; color: var(--muted); }
 .url-form[hidden] { display: none !important; }
+
+.yt-app { padding: 0 12px 10px; display: flex; flex-direction: column; gap: 6px; }
+.yt-app-btn { background: #ff0033; border: 0; color: #fff; }
