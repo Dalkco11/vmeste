@@ -852,6 +852,8 @@ async function refreshSidestore() {
     }
   } catch (e) {
     if (Date.now() - ssWarnedAt > 3600 * 1000) { ssWarnedAt = Date.now(); warn('sidestore refresh failed:', e.message); }
+    // разовый сбой сети не должен задерживать релиз на 10 минут
+    setTimeout(() => refreshSidestore().catch(() => {}), 60 * 1000).unref?.();
   }
   await mirrorApk();
 }
