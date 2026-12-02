@@ -145,7 +145,19 @@ function askProfile() {
 }
 
 /* ---------------- высота экрана (клавиатура iOS) ---------------- */
+// «Клавиатура открыта» = экран заметно ниже обычного, а не просто фокус в поле:
+// на Android «назад» прячет клавиатуру, оставляя фокус, и поле уезжало под системные кнопки.
+let fullViewportH = 0;
+function updateKbClass() {
+  const h = window.visualViewport?.height || window.innerHeight;
+  fullViewportH = Math.max(fullViewportH, h);
+  const kbOpen = fullViewportH - h > 150 && document.activeElement?.id === 'msg-input';
+  document.body.classList.toggle('kb', kbOpen);
+}
+screen.orientation?.addEventListener?.('change', () => { fullViewportH = 0; });
+
 function fitViewport() {
+  updateKbClass();
   const h = window.visualViewport?.height || window.innerHeight;
   document.documentElement.style.setProperty('--app-h', `${Math.round(h)}px`);
   if (window.scrollY) window.scrollTo(0, 0);
@@ -1242,8 +1254,8 @@ $('msg-input').addEventListener('focus', () => {
   for (const ms of [60, 300, 600]) setTimeout(() => { if (stickBottom) scrollChat(true); }, ms);
 });
 // Клавиатура открыта — нижний отступ под полоску «домой» не нужен (она под клавиатурой)
-$('msg-input').addEventListener('focus', () => document.body.classList.add('kb'));
-$('msg-input').addEventListener('blur', () => document.body.classList.remove('kb'));
+$('msg-input').addEventListener('focus', () => setTimeout(updateKbClass, 350));
+$('msg-input').addEventListener('blur', updateKbClass);
 
 /* ---------------- выбор видео ---------------- */
 function openSheet() {
