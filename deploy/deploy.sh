@@ -98,7 +98,7 @@ sed "s/__DOMAIN__/$DOMAIN/g" deploy/nginx.conf.tpl > "$CONF"
 ln -sf "$CONF" /etc/nginx/sites-enabled/vmeste
 nginx -t && systemctl reload nginx
 
-sleep 1
+sleep 3
 systemctl is-active vmeste
 curl -fsS "https://$DOMAIN/api/health" && echo
 REMOTE

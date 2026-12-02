@@ -65,6 +65,12 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/ipa/Payload"
           cp -R "$RUNNER_TEMP/App.xcarchive/Products/Applications/App.app" "$RUNNER_TEMP/ipa/Payload/"
+          # Apple не принимает кириллицу в имени App ID, поэтому в Info.plist — «Vmeste»,
+          # а на экране «Домой» показываем «Вместе» через локализацию (SideStore её не читает)
+          for d in ios/App/App/Localized/*.lproj; do
+            mkdir -p "$RUNNER_TEMP/ipa/Payload/App.app/$(basename "$d")"
+            cp "$d/InfoPlist.strings" "$RUNNER_TEMP/ipa/Payload/App.app/$(basename "$d")/"
+          done
           IPA="Vmeste-$VERSION-$BUILD.ipa"
           (cd "$RUNNER_TEMP/ipa" && zip -qry "$GITHUB_WORKSPACE/$IPA" Payload)
           echo "IPA=$IPA" >> "$GITHUB_ENV"
