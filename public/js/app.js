@@ -102,6 +102,7 @@ const ident = () => ({ clientId, deviceKey });
 let profile = store('vmeste.profile');
 
 const native = !!window.Capacitor?.isNativePlatform?.();
+const platform = window.Capacitor?.getPlatform?.() || 'web';
 const CapApp = window.Capacitor?.Plugins?.App;
 
 function askProfile() {
@@ -482,7 +483,20 @@ function renderEmpty() {
 host.on('error', (msg) => { playerError = msg; renderEmpty(); });
 host.on('loading', (v) => { if (v) playerError = ''; renderEmpty(); renderSpinner(); });
 host.on('buffering', renderSpinner);
-host.on('state', () => { renderControls(); renderSpinner(); checkEnded(); });
+host.on('state', () => { renderControls(); renderSpinner(); checkEnded(); syncAutoPip(); });
+
+// Android-приложение: при сворачивании во время просмотра само уходит в мини-плеер
+let autoPipOn = false;
+function syncAutoPip() {
+  const Pip = platform === 'android' ? window.Capacitor?.Plugins?.Pip : null;
+  if (!Pip?.setAutoEnter) return;
+  const on = host.kind === 'html' && !host.paused && !!room?.state?.playing;
+  if (on === autoPipOn) return;
+  autoPipOn = on;
+  const v = $('video');
+  const aspectRatio = v.videoWidth && v.videoHeight ? v.videoWidth / v.videoHeight : 16 / 9;
+  Pip.setAutoEnter({ enabled: on, aspectRatio }).catch(() => {});
+}
 
 // Видео доиграло — через 5 с освобождаем комнату под следующее (если за это время ничего не поменяли)
 let endTimer = null;
@@ -1330,26 +1344,41 @@ function openDeepLink(raw) {
   if (ROOM_RE.test(code)) go(`/r/${code}`);
 }
 
+let latestApp = null;
+
 async function checkAppUpdate() {
-  if (!native || !CapApp?.getInfo) return;
+  if (!native || !CapApp?.getInfo || (platform !== 'ios' && platform !== 'android')) return;
   try {
-    const [info, latest] = await Promise.all([CapApp.getInfo(), api('GET', '/api/app/ios')]);
+    const [info, latest] = await Promise.all([CapApp.getInfo(), api('GET', `/api/app/${platform}`)]);
     const banner = $('app-banner');
     const newer = latest?.build && Number(latest.build) > Number(info.build);
-    if (!newer || store('vmeste.updateDismissed') === String(latest.build)) { banner.hidden = true; return; }
+    if (!newer || store('vmeste.updateDismissed') === `${platform}:${latest.build}`) { banner.hidden = true; return; }
+    latestApp = latest;
     $('app-banner-text').textContent = `Вышло обновление ${latest.version}`;
-    banner.dataset.build = String(latest.build);
+    $('app-banner-update').textContent = platform === 'android' ? 'Установить' : 'Обновить';
+    banner.dataset.build = `${platform}:${latest.build}`;
     banner.hidden = false;
   } catch {}
 }
-$('app-banner-update').onclick = () => { location.href = 'sidestore://'; };
+$('app-banner-update').onclick = () => {
+  if (platform === 'android') {
+    // APK скачивает и ставит системный браузер/установщик, не WebView
+    const url = latestApp?.url || 'https://vmeste.20tps.bond/dl/android/latest.apk';
+    const launcher = window.Capacitor?.Plugins?.AppLauncher;
+    if (launcher?.openUrl) launcher.openUrl({ url }).catch(() => { location.href = url; });
+    else location.href = url;
+    toast('Скачивается обновление — потом нажми «Установить»', 5000);
+  } else {
+    location.href = 'sidestore://';
+  }
+};
 $('app-banner-close').onclick = () => {
   store('vmeste.updateDismissed', $('app-banner').dataset.build || '');
   $('app-banner').hidden = true;
 };
 
 function renderAutoUpdateCard() {
-  $('autoupdate-card').hidden = !native || !!store('vmeste.sourceAdded');
+  $('autoupdate-card').hidden = platform !== 'ios' || !!store('vmeste.sourceAdded');
 }
 $('btn-add-source').onclick = () => {
   store('vmeste.sourceAdded', 1);

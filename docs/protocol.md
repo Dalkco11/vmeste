@@ -161,3 +161,21 @@ msg    = { id, kind: 'user'|'system', clientId?, name?, color?, text, ts,
   (отдаётся после рестарта и при сбоях GitHub; если ни разу не получили — `versions: []`).
   `Cache-Control: public, max-age=300`.
 - `GET /api/app/ios` → `{version, build, date, notes, downloadURL}` самой новой версии или `{version:null}`.
+
+## Android: APK с нашего сервера
+
+CI прикладывает `Vmeste-<X.Y.Z>-<build>.apk` к тем же GitHub Releases (`GITHUB_REPO`), что и `.ipa`
+(build — свой счётчик Android, versionCode). Тот же опрос релизов (раз в 10 минут, ETag, кэш в
+`DATA_DIR/sidestore-cache.json`) собирает и список APK (без draft и prerelease, новые первыми:
+semver, затем build).
+
+- Зеркало: самый новый APK скачивается (редиректы, таймаут 10 мин, ≤ 200 МБ, по одному) в
+  `DATA_DIR/apk/<имя>.part`; если число байт ≠ размеру ассета — файл удаляется; иначе переименовывается в
+  `<имя>` и записывается в `DATA_DIR/apk/latest.json`. Хранятся 2 новейших, старые удаляются. Отдаются только
+  полностью скачанные файлы из `latest.json`; остатки `.part` чистятся при старте.
+- `GET /api/app/android` → `{version, build, size, date, notes, url}`, `url = {PUBLIC_URL}/dl/android/<имя>.apk`;
+  `{version:null}`, пока ничего не скачано.
+- `GET /dl/android/<имя>.apk` — файл (`application/vnd.android.package-archive`, `Content-Disposition: attachment`,
+  `Range`, `Cache-Control: public, max-age=86400`); `GET /dl/android/latest.apk` → `302` на новейший. Остальные
+  `/dl/...` по-прежнему отдаются из `PUBLIC_DIR`.
+- `GET /android` — страница установки (кнопка «Скачать APK», версия и размер, три шага; «Скоро будет», пока нет файла).

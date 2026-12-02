@@ -9,7 +9,7 @@ import { spawn } from 'node:child_process';
 import dns from 'node:dns/promises';
 import net from 'node:net';
 import { pipeline } from 'node:stream/promises';
-import { Transform } from 'node:stream';
+import { Readable, Transform } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 import * as webpush from 'web-push';
@@ -76,6 +76,8 @@ const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
 const warn = (...a) => console.warn(new Date().toISOString().slice(11, 19), ...a);
 
 fs.mkdirSync(MEDIA_DIR, { recursive: true });
+const APK_DIR = path.join(DATA_DIR, 'apk');
+fs.mkdirSync(APK_DIR, { recursive: true });
 fs.mkdirSync(TMP_DIR, { recursive: true });
 
 // ---------------------------------------------------------------- rooms
@@ -723,12 +725,14 @@ h1{margin:0;font-size:28px}
 // ---------------------------------------------------------------- SideStore source (из GitHub Releases)
 const IPA_RE = /^Vmeste-(\d+\.\d+\.\d+)-(\d+)\.ipa$/;
 let ssVersions = [];
+let ssApks = []; // из релизов GitHub, новые первыми
 let ssEtag = null;
 {
   const c = readJsonFile(SIDESTORE_CACHE_FILE);
   if (c && Array.isArray(c.versions)) { ssVersions = c.versions; ssEtag = typeof c.etag === 'string' ? c.etag : null; }
+  if (c && Array.isArray(c.apks)) ssApks = c.apks; else ssEtag = null; // старый кэш без APK — перечитать релизы
 }
-const ssSaver = makeSaver(SIDESTORE_CACHE_FILE, () => ({ version: 1, etag: ssEtag, versions: ssVersions }));
+const ssSaver = makeSaver(SIDESTORE_CACHE_FILE, () => ({ version: 2, etag: ssEtag, versions: ssVersions, apks: ssApks }));
 const cmpVer = (a, b) => {
   const x = a.version.split('.').map(Number), y = b.version.split('.').map(Number);
   for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return y[i] - x[i];
@@ -758,25 +762,140 @@ function parseReleases(list) {
   }
   return out.sort(cmpVer);
 }
+const APK_RE = /^Vmeste-(\d+\.\d+\.\d+)-(\d+)\.apk$/;
+function parseApks(list) {
+  const out = [], seen = new Set();
+  for (const r of Array.isArray(list) ? list : []) {
+    if (!r || r.draft || r.prerelease) continue;
+    for (const a of r.assets || []) {
+      const m = APK_RE.exec(String(a?.name || ''));
+      if (!m || typeof a.browser_download_url !== 'string' || !(Number(a.size) > 0)) continue;
+      if (seen.has(a.name)) continue;
+      seen.add(a.name);
+      out.push({ name: a.name, version: m[1], buildVersion: m[2], date: r.published_at || null, size: Number(a.size), notes: String(r.body || '').trim().slice(0, 500), downloadURL: a.browser_download_url });
+    }
+  }
+  return out.sort(cmpVer);
+}
+
+// ---- зеркало APK: DATA_DIR/apk, отдаём только полностью скачанные и проверенные по размеру
+const APK_MAX = 200 * 1024 * 1024;
+const APK_LATEST_FILE = path.join(APK_DIR, 'latest.json');
+/** [{name, version, buildVersion, date, size, notes}], новые первыми */
+let apkMirrored = [];
+{
+  const c = readJsonFile(APK_LATEST_FILE);
+  for (const x of Array.isArray(c?.files) ? c.files : []) {
+    if (!x || !APK_RE.test(String(x.name))) continue;
+    try { if (fs.statSync(path.join(APK_DIR, x.name)).size === x.size) apkMirrored.push(x); } catch {}
+  }
+  apkMirrored.sort(cmpVer);
+  for (const n of fs.readdirSync(APK_DIR)) if (n.endsWith('.part')) fs.rmSync(path.join(APK_DIR, n), { force: true });
+}
+let apkBusy = false;
+async function mirrorApk() {
+  const want = ssApks[0];
+  if (apkBusy || !want || want.size > APK_MAX || apkMirrored.some((x) => x.name === want.name)) return;
+  if (apkMirrored[0] && cmpVer(apkMirrored[0], want) < 0) return; // зеркало уже новее
+  apkBusy = true;
+  const dest = path.join(APK_DIR, want.name), part = dest + '.part';
+  try {
+    log(`apk: mirroring ${want.name}`);
+    const r = await fetch(want.downloadURL, { redirect: 'follow', headers: { 'User-Agent': 'vmeste-server' }, signal: AbortSignal.timeout(10 * 60 * 1000) });
+    if (!r.ok || !r.body) throw new Error(`HTTP ${r.status}`);
+    let got = 0;
+    const counter = new Transform({
+      transform(chunk, _e, cb) { got += chunk.length; cb(got > want.size || got > APK_MAX ? new Error('too big') : null, chunk); },
+    });
+    await pipeline(Readable.fromWeb(r.body), counter, fs.createWriteStream(part));
+    if (got !== want.size) throw new Error(`size mismatch ${got} != ${want.size}`);
+    await fsp.rename(part, dest);
+    const { downloadURL, ...meta } = want;
+    apkMirrored = [meta, ...apkMirrored.filter((x) => x.name !== want.name)].sort(cmpVer);
+    const drop = apkMirrored.splice(2);
+    await fsp.writeFile(APK_LATEST_FILE + '.tmp', JSON.stringify({ version: 1, files: apkMirrored }));
+    await fsp.rename(APK_LATEST_FILE + '.tmp', APK_LATEST_FILE);
+    for (const x of drop) await fsp.rm(path.join(APK_DIR, x.name), { force: true });
+    log(`apk: mirrored ${want.name} (${(got / 1048576).toFixed(1)} MB)`);
+  } catch (e) {
+    fsp.rm(part, { force: true }).catch(() => {});
+    warn('apk mirror failed:', e.message);
+  } finally { apkBusy = false; }
+}
+
 let ssWarnedAt = 0;
 async function refreshSidestore() {
   try {
     const headers = { Accept: 'application/vnd.github+json', 'User-Agent': 'vmeste-server' };
-    if (ssEtag && ssVersions.length) headers['If-None-Match'] = ssEtag;
+    if (ssEtag && (ssVersions.length || ssApks.length)) headers['If-None-Match'] = ssEtag;
     const r = await fetch(`${GITHUB_API_BASE}/repos/${GITHUB_REPO}/releases?per_page=30`, { headers, signal: AbortSignal.timeout(20000) });
-    if (r.status === 304) return;
-    if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    const versions = parseReleases(await r.json());
-    ssVersions = versions;
-    ssEtag = r.headers.get('etag') || null;
-    ssSaver.schedule();
-    log(`sidestore: ${versions.length} version(s)`);
+    if (r.status !== 304) {
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const list = await r.json();
+      const versions = parseReleases(list);
+      ssVersions = versions;
+      ssApks = parseApks(list);
+      ssEtag = r.headers.get('etag') || null;
+      ssSaver.schedule();
+      log(`sidestore: ${versions.length} ios, ${ssApks.length} apk version(s)`);
+    }
   } catch (e) {
     if (Date.now() - ssWarnedAt > 3600 * 1000) { ssWarnedAt = Date.now(); warn('sidestore refresh failed:', e.message); }
   }
+  await mirrorApk();
 }
 const ssTimer = setInterval(refreshSidestore, 10 * 60 * 1000);
 ssTimer.unref();
+
+// ---- /api/app/android, /dl/android/*, /android
+const fmtMb = (n) => (n / 1048576).toFixed(1).replace('.', ',') + ' МБ';
+function androidInfo() {
+  const v = apkMirrored[0];
+  return v ? { version: v.version, build: Number(v.buildVersion), size: v.size, date: v.date, notes: v.notes, url: `${PUBLIC_URL}/dl/android/${v.name}` } : { version: null };
+}
+async function handleDlAndroid(req, res, name) {
+  if (name === 'latest.apk') {
+    const v = apkMirrored[0];
+    if (!v) { res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('Not found'); }
+    res.writeHead(302, { Location: `/dl/android/${v.name}`, 'Cache-Control': 'no-cache' });
+    return res.end();
+  }
+  if (APK_RE.test(name) && apkMirrored.some((x) => x.name === name) &&
+    await serveFile(req, res, path.join(APK_DIR, name), { cache: 'public, max-age=86400', headers: { 'Content-Disposition': `attachment; filename="${name}"` } })) return;
+  res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+  res.end('Not found');
+}
+function handleAndroidPage(req, res) {
+  const v = apkMirrored[0];
+  const main = v ? `<h1>Вместе для Android</h1>
+<p class="ver">Версия ${v.version} · ${fmtMb(v.size)}</p>
+<a class="btn" href="/dl/android/latest.apk">Скачать APK</a>
+<ol><li>Скачай файл</li><li>Открой его</li><li>Разреши установку из этого источника</li><li>Нажми «Установить»</li></ol>
+<p class="hint">Обновления потом приходят прямо в приложении</p>` : `<h1>Вместе для Android</h1><p class="ver">Скоро будет</p>`;
+  const html = `<!doctype html>
+<html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="dark"><title>Вместе для Android</title>
+<style>
+html,body{margin:0;background:#120b1f;color:#fff;font:16px/1.45 system-ui,sans-serif}
+main{min-height:100vh;box-sizing:border-box;padding:24px 20px;display:flex;flex-direction:column;justify-content:center;align-items:center;text-align:center;gap:14px}
+h1{margin:0;font-size:26px}
+.ver{margin:0;color:#b9aecf}
+.btn{display:block;width:100%;max-width:340px;box-sizing:border-box;padding:16px 20px;border-radius:14px;background:#ff6b8b;color:#fff;font-size:18px;font-weight:600;text-decoration:none}
+ol{max-width:340px;text-align:left;margin:4px 0;padding-left:22px;color:#e6dff5}
+.hint{max-width:340px;color:#b9aecf;font-size:14px;margin:0}
+</style></head><body><main>
+${main}
+</main></body></html>`;
+  res.writeHead(200, {
+    'Content-Type': 'text/html; charset=utf-8',
+    'Content-Length': Buffer.byteLength(html),
+    'Cache-Control': 'no-store',
+    'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'",
+    'X-Content-Type-Options': 'nosniff',
+  });
+  res.end(req.method === 'HEAD' ? undefined : html);
+}
 
 function sidestoreSource() {
   const iconURL = `${PUBLIC_URL}/icons/icon-512.png`;
@@ -1591,6 +1710,7 @@ const MIME = {
   '.webp': 'image/webp',
   '.ico': 'image/x-icon',
   '.mp4': 'video/mp4',
+  '.apk': 'application/vnd.android.package-archive',
   '.webm': 'video/webm',
   '.m4a': 'audio/mp4',
   '.mp3': 'audio/mpeg',
@@ -1608,7 +1728,7 @@ function resolveSafe(root, rel) {
   return full === root || full.startsWith(root + path.sep) ? full : null;
 }
 
-async function serveFile(req, res, file, { cache }) {
+async function serveFile(req, res, file, { cache, headers: extra = {} }) {
   let st;
   try { st = await fsp.stat(file); } catch { return false; }
   if (!st.isFile()) return false;
@@ -1620,6 +1740,7 @@ async function serveFile(req, res, file, { cache }) {
     'Last-Modified': st.mtime.toUTCString(),
     'X-Content-Type-Options': 'nosniff',
     'Cache-Control': cache,
+    ...extra,
   };
   let status = 200, start = 0, end = size - 1;
   const range = req.headers.range;
@@ -1716,6 +1837,9 @@ const server = http.createServer(async (req, res) => {
       return res.end('Not found');
     }
     if ((req.method === 'GET' || req.method === 'HEAD') && p === '/sidestore.json') return sendPublicJson(req, res, sidestoreSource());
+    if ((req.method === 'GET' || req.method === 'HEAD') && (m = /^\/dl\/android\/([^/]+)$/.exec(p))) return await handleDlAndroid(req, res, m[1]);
+    if ((req.method === 'GET' || req.method === 'HEAD') && p === '/android') return handleAndroidPage(req, res);
+    if (req.method === 'GET' && p === '/api/app/android') return sendJson(res, 200, androidInfo());
     if (req.method === 'GET' && p === '/api/app/ios') {
       const v = ssVersions[0];
       return sendJson(res, 200, v ? { version: v.version, build: Number(v.buildVersion), date: v.date, notes: v.localizedDescription, downloadURL: v.downloadURL } : { version: null });
