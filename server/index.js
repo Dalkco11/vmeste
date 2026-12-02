@@ -21,6 +21,21 @@ const PORT = num(process.env.PORT, 3077);
 const HOST = process.env.HOST || '127.0.0.1';
 const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(ROOT, 'data'));
 const PUBLIC_DIR = path.resolve(process.env.PUBLIC_DIR || path.join(ROOT, 'public'));
+
+// Отпечаток статики: клиент сравнивает его при переподключении и сам подтягивает новый интерфейс
+// (iOS-приложение держит страницу в памяти неделями).
+const BUILD_ID = (() => {
+  const h = crypto.createHash('sha1');
+  const walk = (dir) => {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      const p = path.join(dir, e.name);
+      if (e.isDirectory()) { if (e.name !== 'dl') walk(p); }
+      else if (/\.(html|js|css|webmanifest)$/.test(e.name)) h.update(e.name).update(fs.readFileSync(p));
+    }
+  };
+  try { walk(PUBLIC_DIR); } catch {}
+  return h.digest('hex').slice(0, 12);
+})();
 const YTDLP_BIN = process.env.YTDLP_BIN || 'yt-dlp';
 const YTDLP_COOKIES = process.env.YTDLP_COOKIES || '';
 const FFMPEG_WRAP = (process.env.FFMPEG_WRAP || '').split(' ').filter(Boolean);
@@ -1018,6 +1033,7 @@ function onJoin(ws, m) {
   send(ws, {
     t: 'welcome',
     you: id,
+    build: BUILD_ID,
     serverTime: Date.now(),
     room: {
       code: room.code,

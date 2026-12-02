@@ -334,6 +334,10 @@ function onMessage(m) {
   switch (m.t) {
     case 'welcome': {
       setConn('on');
+      if (m.build) {
+        if (!loadedBuild) loadedBuild = m.build;
+        else if (m.build !== loadedBuild) { reloadPending = true; }
+      }
       room.you = m.you;
       clock.add(Date.now(), m.serverTime);
       room.members = m.room.members;
@@ -396,6 +400,21 @@ function reconnectNow() {
   if (ws) { const old = ws; ws = null; old.onclose = null; old.close(); }
   connect();
 }
+
+// Сервер обновился → перезагружаем интерфейс, но не посреди просмотра, загрузки или набора текста.
+let loadedBuild = null;
+let reloadPending = false;
+function maybeReload() {
+  if (!reloadPending) return;
+  const busy = room?.state?.playing
+    || [...localUploads.values()].some((u) => u.state === 'active')
+    || $('msg-input').value.trim()
+    || document.activeElement?.matches?.('input, textarea');
+  if (busy) return;
+  reloadPending = false;
+  location.reload();
+}
+setInterval(maybeReload, 5000);
 
 function applyState(state, action, by) {
   const prevKey = room.state?.source ? JSON.stringify(room.state.source) : '';
