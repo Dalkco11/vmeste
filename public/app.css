@@ -82,6 +82,16 @@ h2 { font-size: 18px; margin: 0 0 8px; }
   padding: 14px 16px; border-radius: 12px; border: 1px solid var(--line); background: var(--bg-2); text-align: left;
 }
 .recent li .code { font-family: ui-monospace, Menlo, monospace; font-weight: 700; letter-spacing: 1px; }
+.autoupdate-card { text-align: left; background: var(--bg-2); border: 1px solid var(--accent-2); border-radius: 14px; padding: 14px; }
+.autoupdate-card p { margin: 6px 0; overflow-wrap: anywhere; }
+.card-actions { display: flex; gap: 8px; align-items: center; margin: 8px 0; }
+.app-banner {
+  position: fixed; z-index: 70; left: 8px; right: 8px; top: calc(8px + var(--safe-t));
+  display: flex; align-items: center; gap: 8px; padding: 8px 8px 8px 14px;
+  background: var(--bg-3); border: 1px solid var(--accent); border-radius: 14px; box-shadow: 0 8px 30px rgba(0,0,0,.5);
+  max-width: 520px; margin: 0 auto; font-size: 14px; font-weight: 600;
+}
+.app-banner span { flex: 1; }
 .install-hint { font-size: 14px; color: var(--muted); background: var(--bg-2); border: 1px dashed var(--line); padding: 12px; border-radius: 12px; text-align: left; }
 
 /* ---------- Комната ---------- */

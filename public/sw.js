@@ -1,4 +1,4 @@
-const CACHE = 'vmeste-v2';
+const CACHE = 'vmeste-v3';
 
 self.addEventListener('push', (e) => {
   let d = {};

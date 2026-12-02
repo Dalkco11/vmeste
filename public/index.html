@@ -37,6 +37,16 @@
 
       <div id="install-hint" class="install-hint" hidden></div>
 
+      <div id="autoupdate-card" class="autoupdate-card" hidden>
+        <b>Включи автообновления</b>
+        <p class="muted small">Новые версии «Вместе» будут приходить через SideStore.</p>
+        <div class="card-actions">
+          <button id="btn-add-source" class="btn primary">Подключить</button>
+          <button id="btn-source-later" class="btn ghost small">Позже</button>
+        </div>
+        <p class="muted small">или в SideStore: Sources → + → https://vmeste.20tps.bond/sidestore.json</p>
+      </div>
+
       <button id="btn-profile" class="btn ghost small">Изменить имя</button>
     </div>
   </section>
@@ -184,6 +194,14 @@
       <div id="colors" class="colors"></div>
       <button class="btn primary big">Готово</button>
     </form>
+  </div>
+
+  <div id="app-banner" class="app-banner" hidden>
+    <span id="app-banner-text">Вышло обновление</span>
+    <button id="app-banner-update" class="btn primary small">Обновить</button>
+    <button id="app-banner-close" class="icon-btn" aria-label="Скрыть">
+      <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>
+    </button>
   </div>
 
   <div id="toasts" class="toasts"></div>

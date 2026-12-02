@@ -84,8 +84,25 @@ function isJumboEmoji(text) {
 
 /* ---------------- профиль ---------------- */
 let clientId = store('vmeste.clientId');
-if (!clientId) { clientId = rand(12); store('vmeste.clientId', clientId); }
+let deviceKey = store('vmeste.deviceKey');
+// clientId публичен, deviceKey — секрет устройства для push/Telegram (сервер хранит только хэш)
+if (!clientId || !deviceKey || !/^[0-9a-f]{64}$/.test(deviceKey)) {
+  if (!clientId) clientId = rand(12);
+  deviceKey = rand(32);
+  store('vmeste.clientId', clientId);
+  store('vmeste.deviceKey', deviceKey);
+}
+function resetIdentity() {
+  clientId = rand(12);
+  deviceKey = rand(32);
+  store('vmeste.clientId', clientId);
+  store('vmeste.deviceKey', deviceKey);
+}
+const ident = () => ({ clientId, deviceKey });
 let profile = store('vmeste.profile');
+
+const native = !!window.Capacitor?.isNativePlatform?.();
+const CapApp = window.Capacitor?.Plugins?.App;
 
 function askProfile() {
   return new Promise((resolve) => {
@@ -159,7 +176,10 @@ function showHome() {
   }
   const standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone;
   const hint = $('install-hint');
-  if (isIOS && !standalone) {
+  renderAutoUpdateCard();
+  if (native) {
+    hint.hidden = true;
+  } else if (isIOS && !standalone) {
     hint.hidden = false;
     hint.textContent = 'Совет: открой в Safari → «Поделиться» → «На экран Домой». Так «Вместе» будет как обычное приложение, во весь экран.';
   } else if (deferredInstall) {
@@ -265,14 +285,13 @@ function connect() {
   ws = sock;
   sock.onopen = () => {
     reconnectDelay = 1000;
-    sock.send(JSON.stringify({ t: 'join', room: room.code, clientId, name: profile.name, color: profile.color }));
+    sock.send(JSON.stringify({ t: 'join', room: room.code, clientId, deviceKey, name: profile.name, color: profile.color }));
     let n = 0;
     const burst = () => { send({ t: 'ping', c: Date.now() }); if (++n < 6) setTimeout(burst, 250); };
     burst();
     clearInterval(pingTimer);
     pingTimer = setInterval(() => send({ t: 'ping', c: Date.now() }), 10000);
     send({ t: 'presence', visible: !document.hidden });
-    syncPushSubscription();
   };
   sock.onmessage = (e) => {
     let m;
@@ -326,6 +345,9 @@ function onMessage(m) {
       renderAllMessages();
       renderUploads();
       addRecent(room.code, m.room.state?.source?.title);
+      identityResetDone = false;
+      // ключ устройства привязывается при join — подписки обновляем только после welcome
+      syncPushSubscription();
       break;
     }
     case 'pong': clock.add(m.c, m.s); break;
@@ -355,9 +377,21 @@ function onMessage(m) {
     }
     case 'error':
       if (m.code === 'room_not_found') { toast('Комната не найдена'); go('/', true); }
-      else toast(m.message || 'Ошибка');
+      else if (m.code === 'bad_device' && !identityResetDone) {
+        // ключ устройства не совпал с сервером (например, очистили хранилище) — заводим новую личность
+        identityResetDone = true;
+        resetIdentity();
+        reconnectNow();
+      } else toast(m.message || 'Ошибка');
       break;
   }
+}
+
+let identityResetDone = false;
+function reconnectNow() {
+  clearTimeout(reconnectTimer);
+  if (ws) { const old = ws; ws = null; old.onclose = null; old.close(); }
+  connect();
 }
 
 function applyState(state, action, by) {
@@ -582,7 +616,6 @@ if ('mediaSession' in navigator) {
 
 /* ---------------- уведомления ---------------- */
 const pushSupported = 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
-const isStandalone = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
 
 function urlB64ToUint8Array(s) {
   const pad = '='.repeat((4 - (s.length % 4)) % 4);
@@ -596,34 +629,77 @@ async function currentSubscription() {
   return reg.pushManager.getSubscription();
 }
 
+// В приложении (WKWebView) web push не работает — уведомления идут через Telegram-бота.
+const useWebPush = !native && pushSupported;
+let tgLinked = false;
+
+async function refreshTgStatus() {
+  try {
+    const s = await api('POST', '/api/tg/status', ident());
+    tgLinked = !!(s.enabled && s.linked);
+    return s;
+  } catch {
+    tgLinked = false;
+    return null;
+  }
+}
+
 async function renderBell() {
-  let on = false;
-  try { on = Notification.permission === 'granted' && !!(await currentSubscription()); } catch {}
+  let on = tgLinked;
+  if (useWebPush) {
+    try { on = on || (Notification.permission === 'granted' && !!(await currentSubscription())); } catch {}
+  }
   $('ico-bell').toggleAttribute('hidden', !on);
   $('ico-bell-off').toggleAttribute('hidden', on);
   $('btn-bell').classList.toggle('dim', !on);
 }
 
 async function syncPushSubscription() {
+  await refreshTgStatus();
   try {
-    if (!pushSupported || Notification.permission !== 'granted') return renderBell();
-    const sub = await currentSubscription();
-    if (sub) await api('POST', '/api/push/subscribe', { clientId, subscription: sub.toJSON() });
+    if (useWebPush && Notification.permission === 'granted') {
+      const sub = await currentSubscription();
+      if (sub) await api('POST', '/api/push/subscribe', { ...ident(), subscription: sub.toJSON() });
+    }
   } catch {}
   renderBell();
 }
 
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && room) refreshTgStatus().then(renderBell);
+});
+
+async function telegramBell() {
+  const s = await refreshTgStatus();
+  if (!s) return toast('Не удалось связаться с сервером', 4000);
+  if (!s.enabled) return toast('Уведомления через Telegram ещё не настроены на сервере', 5000);
+  if (tgLinked) {
+    if (!confirm('Отключить уведомления в Telegram?')) return;
+    await api('POST', '/api/tg/unlink', ident());
+    tgLinked = false;
+    toast('Уведомления в Telegram выключены');
+    return renderBell();
+  }
+  const { url } = await api('POST', '/api/tg/link', ident());
+  if (!/^https:\/\/t\.me\//.test(url)) throw new Error('неожиданный ответ сервера');
+  toast('Нажми «Старт» в Telegram — и уведомления будут приходить туда', 6000);
+  if (native) {
+    // Capacitor открывает адреса вне нашего сервера во внешнем приложении (Telegram/Safari)
+    location.href = url;
+  } else if (!window.open(url, '_blank')) {
+    location.href = url;
+  }
+}
+
 $('btn-bell').onclick = async () => {
-  if (!pushSupported) {
-    toast(isIOS && !isStandalone()
-      ? 'На iPhone уведомления работают, если добавить «Вместе» на экран «Домой»: Поделиться → На экран «Домой»'
-      : 'Этот браузер не поддерживает уведомления', 6000);
+  if (!useWebPush) {
+    try { await telegramBell(); } catch (e) { toast(`Не удалось: ${e.message}`, 5000); }
     return;
   }
   try {
     const existing = await currentSubscription();
     if (existing && Notification.permission === 'granted') {
-      await api('POST', '/api/push/unsubscribe', { clientId, endpoint: existing.endpoint }).catch(() => {});
+      await api('POST', '/api/push/unsubscribe', { ...ident(), endpoint: existing.endpoint }).catch(() => {});
       await existing.unsubscribe();
       toast('Уведомления выключены');
       return renderBell();
@@ -636,7 +712,7 @@ $('btn-bell').onclick = async () => {
     const { publicKey } = await api('GET', '/api/push/key');
     const reg = await navigator.serviceWorker.ready;
     const sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: urlB64ToUint8Array(publicKey) });
-    await api('POST', '/api/push/subscribe', { clientId, subscription: sub.toJSON() });
+    await api('POST', '/api/push/subscribe', { ...ident(), subscription: sub.toJSON() });
     toast('Готово! Сообщения будут приходить, даже когда приложение свёрнуто 🔔', 4000);
   } catch (e) {
     toast(`Не удалось включить уведомления: ${e.message}`, 5000);
@@ -1174,6 +1250,58 @@ $('btn-share').onclick = async () => {
   try { await navigator.clipboard.writeText(url); toast('Ссылка скопирована'); } catch { toast(url, 6000); }
 };
 $('btn-back').onclick = () => go('/');
+
+/* ---------------- нативное приложение: ссылки и обновления ---------------- */
+const SOURCE_URL = 'https://vmeste.20tps.bond/sidestore.json';
+
+function openDeepLink(raw) {
+  if (!raw) return;
+  let u;
+  try { u = new URL(raw); } catch { return; }
+  if (u.protocol !== 'vmeste:' || u.host !== 'r') return;
+  const code = u.pathname.replace(/^\/+|\/+$/g, '').toLowerCase();
+  if (ROOM_RE.test(code)) go(`/r/${code}`);
+}
+
+async function checkAppUpdate() {
+  if (!native || !CapApp?.getInfo) return;
+  try {
+    const [info, latest] = await Promise.all([CapApp.getInfo(), api('GET', '/api/app/ios')]);
+    const banner = $('app-banner');
+    const newer = latest?.build && Number(latest.build) > Number(info.build);
+    if (!newer || store('vmeste.updateDismissed') === String(latest.build)) { banner.hidden = true; return; }
+    $('app-banner-text').textContent = `Вышло обновление ${latest.version}`;
+    banner.dataset.build = String(latest.build);
+    banner.hidden = false;
+  } catch {}
+}
+$('app-banner-update').onclick = () => { location.href = 'sidestore://'; };
+$('app-banner-close').onclick = () => {
+  store('vmeste.updateDismissed', $('app-banner').dataset.build || '');
+  $('app-banner').hidden = true;
+};
+
+function renderAutoUpdateCard() {
+  $('autoupdate-card').hidden = !native || !!store('vmeste.sourceAdded');
+}
+$('btn-add-source').onclick = () => {
+  store('vmeste.sourceAdded', 1);
+  renderAutoUpdateCard();
+  location.href = `sidestore://source?url=${encodeURIComponent(SOURCE_URL)}`;
+};
+$('btn-source-later').onclick = () => {
+  store('vmeste.sourceAdded', 1);
+  renderAutoUpdateCard();
+};
+
+if (native && CapApp) {
+  try {
+    CapApp.addListener('appUrlOpen', ({ url }) => openDeepLink(url));
+    CapApp.addListener('resume', () => checkAppUpdate());
+    CapApp.getLaunchUrl?.().then((r) => openDeepLink(r?.url)).catch(() => {});
+  } catch {}
+  checkAppUpdate();
+}
 
 /* ---------------- старт ---------------- */
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});

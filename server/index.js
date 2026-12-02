@@ -37,6 +37,14 @@ const ROOMS_FILE = path.join(DATA_DIR, 'rooms.json');
 const PUSH_FILE = path.join(DATA_DIR, 'push.json');
 const VAPID_FILE = path.join(DATA_DIR, 'vapid.json');
 const PUSH_ALLOW_HTTP = process.env.PUSH_ALLOW_HTTP === '1';
+const DEVICES_FILE = path.join(DATA_DIR, 'devices.json');
+const TG_FILE = path.join(DATA_DIR, 'tg.json');
+const SIDESTORE_CACHE_FILE = path.join(DATA_DIR, 'sidestore-cache.json');
+const PUBLIC_URL = (process.env.PUBLIC_URL || 'https://vmeste.20tps.bond').replace(/\/+$/, '');
+const TG_TOKEN = process.env.TELEGRAM_BOT_TOKEN || '';
+const TG_API_BASE = (process.env.TELEGRAM_API_BASE || 'https://api.telegram.org').replace(/\/+$/, '');
+const GITHUB_REPO = process.env.GITHUB_REPO || 'Dalkco11/vmeste';
+const GITHUB_API_BASE = (process.env.GITHUB_API_BASE || 'https://api.github.com').replace(/\/+$/, '');
 
 const CODE_ALPHABET = 'abcdefghjkmnpqrstuvwxyz23456789';
 const MAX_MESSAGES = 300;
@@ -240,8 +248,8 @@ const pushWarned = new Set();
 function notify(room, clientIds, payload) {
   const body = JSON.stringify({ ...payload, room: room.code, url: '/r/' + room.code });
   for (const cid of new Set(clientIds)) {
-    if (!pushSubs[cid]?.length || !isAway(room, cid)) continue;
-    for (const sub of [...pushSubs[cid]]) {
+    if (!isAway(room, cid)) continue;
+    for (const sub of [...(pushSubs[cid] || [])]) {
       try {
         webpush.sendNotification({ endpoint: sub.endpoint, keys: sub.keys }, body, { TTL: 3600, urgency: 'high' }).catch((e) => {
           if (e.statusCode === 404 || e.statusCode === 410) removeSub(cid, sub.endpoint);
@@ -249,6 +257,7 @@ function notify(room, clientIds, payload) {
         });
       } catch (e) { warn('push error:', e.message); }
     }
+    for (const chatId of tgLinks[cid] || []) tgNotify(chatId, room.code, payload);
   }
 }
 
@@ -258,9 +267,12 @@ async function handlePush(req, res, p) {
   try { b = await readJson(req, 4096); } catch (e) { return bail(res, e.code === 'TIMEOUT' ? 408 : 400, 'bad_request'); }
   const clientId = cleanClientId(b?.clientId);
   if (!clientId) return sendJson(res, 400, { error: 'bad_request' });
+  if (!deviceOk(clientId, b.deviceKey)) return sendJson(res, 403, { error: 'bad_device' });
   if (p === '/api/push/subscribe') {
     const sub = validSub(b.subscription);
     if (!sub) return sendJson(res, 400, { error: 'bad_subscription' });
+    // один браузер — одна подписка: снимаем этот endpoint со старых id, иначе придут дубли
+    for (const other of Object.keys(pushSubs)) if (other !== clientId) removeSub(other, sub.endpoint);
     const list = (pushSubs[clientId] || []).filter((x) => x.endpoint !== sub.endpoint);
     list.push({ ...sub, ts: Date.now() });
     pushSubs[clientId] = list.slice(-5);
@@ -274,6 +286,381 @@ async function handlePush(req, res, p) {
   }
   if (typeof b.endpoint === 'string') removeSub(clientId, b.endpoint);
   sendJson(res, 200, { ok: true });
+}
+
+// ---------------------------------------------------------------- JSON files (debounced atomic)
+function makeSaver(file, getData) {
+  let timer = null;
+  const write = async () => {
+    try { await fsp.writeFile(file + '.tmp', JSON.stringify(getData())); await fsp.rename(file + '.tmp', file); }
+    catch (e) { warn(`save ${path.basename(file)} failed:`, e.message); }
+  };
+  return {
+    schedule() { if (!timer) timer = setTimeout(() => { timer = null; write(); }, 1000); },
+    flush() {
+      if (timer) { clearTimeout(timer); timer = null; }
+      try { fs.writeFileSync(file + '.tmp', JSON.stringify(getData())); fs.renameSync(file + '.tmp', file); } catch {}
+    },
+  };
+}
+const readJsonFile = (file) => { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; } };
+
+// ---------------------------------------------------------------- device secrets
+const MAX_DEVICES = 2000;
+const KEY_RE = /^[0-9a-f]{64}$/i;
+/** clientId -> {h: sha256(deviceKey) hex, ts} */
+const devices = new Map();
+for (const [id, d] of Object.entries(readJsonFile(DEVICES_FILE)?.devices || {})) {
+  if (d && typeof d.h === 'string' && /^[0-9a-f]{64}$/.test(d.h)) devices.set(id, { h: d.h, ts: Number(d.ts) || 0 });
+}
+const devicesSaver = makeSaver(DEVICES_FILE, () => ({ version: 1, devices: Object.fromEntries(devices) }));
+const hashKey = (k) => crypto.createHash('sha256').update(String(k).toLowerCase()).digest('hex');
+const sameHash = (a, b) => crypto.timingSafeEqual(Buffer.from(a, 'hex'), Buffer.from(b, 'hex'));
+
+// clientId публичен (виден в members/msg). Уже засвеченный id без привязки занять нельзя —
+// иначе чужой участник мог бы привязать его первым; владелец получит bad_device и новый id.
+function seenClientId(clientId) {
+  if (pushSubs[clientId] || tgLinks[clientId]) return true;
+  for (const room of rooms.values()) {
+    if (room.known.some((k) => k.clientId === clientId)) return true;
+    if (room.messages.some((m) => m.clientId === clientId)) return true;
+  }
+  return false;
+}
+
+/** Вход по WS: true — можно (в т.ч. без ключа), false — ключ не совпал. Первый ключ привязывается. */
+function bindDevice(clientId, key) {
+  if (key === undefined || key === null || key === '') return true;
+  if (typeof key !== 'string' || !KEY_RE.test(key)) return false;
+  const h = hashKey(key);
+  const d = devices.get(clientId);
+  if (d) {
+    if (!sameHash(d.h, h)) return false;
+    d.ts = Date.now();
+  } else {
+    if (seenClientId(clientId)) return false;
+    devices.set(clientId, { h, ts: Date.now() });
+    if (devices.size > MAX_DEVICES) {
+      const old = [...devices.entries()].sort((x, y) => x[1].ts - y[1].ts).slice(0, devices.size - MAX_DEVICES);
+      for (const [id] of old) devices.delete(id);
+    }
+  }
+  devicesSaver.schedule();
+  return true;
+}
+/** HTTP: ключ обязан быть привязан и совпасть. */
+function deviceOk(clientId, key) {
+  if (typeof key !== 'string' || !KEY_RE.test(key)) return false;
+  const d = devices.get(clientId);
+  return !!d && sameHash(d.h, hashKey(key));
+}
+
+// ---------------------------------------------------------------- telegram
+const MAX_CHATS_PER_CLIENT = 3;
+const TG_GAP_MS = 1100;
+const tgSaved = readJsonFile(TG_FILE) || {};
+let tgOffset = Number.isInteger(tgSaved.offset) ? tgSaved.offset : 0;
+/** clientId -> [chatId] */
+const tgLinks = {};
+for (const [cid, list] of Object.entries(tgSaved.links || {})) {
+  const l = (Array.isArray(list) ? list : []).filter((x) => Number.isSafeInteger(x)).slice(0, MAX_CHATS_PER_CLIENT);
+  if (l.length) tgLinks[cid] = l;
+}
+const tgSaver = makeSaver(TG_FILE, () => ({ version: 1, offset: tgOffset, links: tgLinks }));
+let tgBot = null; // username
+const tgTokens = new Map(); // token -> {clientId, exp}
+const tgAbort = new AbortController();
+const sleep = (ms) => new Promise((r) => {
+  const onAbort = () => { clearTimeout(t); r(); };
+  const t = setTimeout(() => { tgAbort.signal.removeEventListener('abort', onAbort); r(); }, ms);
+  tgAbort.signal.addEventListener('abort', onAbort, { once: true });
+});
+const esc = (t) => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+async function tgCall(method, body, timeoutMs = 20000) {
+  const r = await fetch(`${TG_API_BASE}/bot${TG_TOKEN}/${method}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body || {}),
+    signal: AbortSignal.any([tgAbort.signal, AbortSignal.timeout(timeoutMs)]),
+  });
+  let j;
+  try { j = await r.json(); } catch { throw new Error(`telegram ${method}: HTTP ${r.status}`); }
+  return j;
+}
+
+function tgUnlinkChat(chatId) {
+  let changed = false;
+  for (const cid of Object.keys(tgLinks)) {
+    const next = tgLinks[cid].filter((x) => x !== chatId);
+    if (next.length !== tgLinks[cid].length) {
+      changed = true;
+      if (next.length) tgLinks[cid] = next; else delete tgLinks[cid];
+    }
+  }
+  if (changed) tgSaver.schedule();
+  return changed;
+}
+function tgLinkChat(clientId, chatId) {
+  tgUnlinkChat(chatId);
+  const l = tgLinks[clientId] || [];
+  l.push(chatId);
+  tgLinks[clientId] = l.slice(-MAX_CHATS_PER_CLIENT);
+  tgSaver.schedule();
+}
+
+// очередь на чат: сообщения не чаще раза в TG_GAP_MS
+const tgQueues = new Map(); // chatId -> {q, running}
+function tgSend(chatId, payload) {
+  let st = tgQueues.get(chatId);
+  if (!st) { st = { q: [], running: false }; tgQueues.set(chatId, st); }
+  st.q.push({ chat_id: chatId, disable_web_page_preview: true, ...payload });
+  if (st.q.length > 20) st.q.shift();
+  if (!st.running) tgDrain(chatId, st);
+}
+async function tgDrain(chatId, st) {
+  st.running = true;
+  try {
+    while (st.q.length && !tgAbort.signal.aborted) {
+      await tgSendOne(chatId, st.q.shift());
+      await sleep(TG_GAP_MS);
+    }
+  } finally { st.running = false; if (!st.q.length) tgQueues.delete(chatId); }
+}
+async function tgSendOne(chatId, payload) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const r = await tgCall('sendMessage', payload);
+      if (r.ok) return;
+      if (r.error_code === 429 && attempt === 0) { await sleep(Math.min(Math.max(Number(r.parameters?.retry_after) || 1, 1), 60) * 1000); continue; }
+      if (r.error_code === 403) { tgUnlinkChat(chatId); log('telegram: chat blocked, unlinked'); return; }
+      warn(`telegram sendMessage failed (${r.error_code || '?'})`);
+      return;
+    } catch (e) { warn('telegram send error:', e.message); return; }
+  }
+}
+function tgNotify(chatId, roomCode, { title, body }) {
+  tgSend(chatId, {
+    text: `<b>${esc(String(title).slice(0, 100))}</b>\n${esc(String(body).slice(0, 1000))}`,
+    parse_mode: 'HTML',
+    reply_markup: { inline_keyboard: [[{ text: 'Открыть', url: `${PUBLIC_URL}/open/r/${roomCode}` }]] },
+  });
+}
+
+const TG_HELP = 'Это бот уведомлений «Вместе». Чтобы подключить его, открой приложение «Вместе», нажми «Уведомления в Telegram» и перейди по выданной ссылке. /stop — отключить уведомления.';
+function tgOnMessage(msg) {
+  const chatId = msg?.chat?.id;
+  if (!Number.isSafeInteger(chatId) || msg.chat.type !== 'private' || typeof msg.text !== 'string') return;
+  const m = /^\/(start|stop)(?:@\w+)?(?:\s+(\S+))?/.exec(msg.text.trim());
+  if (!m) return;
+  if (m[1] === 'stop') {
+    tgUnlinkChat(chatId);
+    return tgSend(chatId, { text: 'Уведомления отключены. Чтобы включить снова, подключи бота в приложении «Вместе».' });
+  }
+  const now = Date.now();
+  for (const [t, v] of tgTokens) if (v.exp < now) tgTokens.delete(t);
+  const rec = m[2] && /^[\w-]{32}$/.test(m[2]) ? tgTokens.get(m[2]) : null;
+  if (!rec) return tgSend(chatId, { text: TG_HELP });
+  tgTokens.delete(m[2]); // одноразовый
+  // не отбираем чат у другого устройства молча (чужая ссылка не должна отключить уведомления)
+  const owner = Object.keys(tgLinks).find((cid) => tgLinks[cid].includes(chatId));
+  if (owner && owner !== rec.clientId) {
+    return tgSend(chatId, { text: 'Этот чат уже получает уведомления с другого устройства. Отправь /stop и открой ссылку из приложения ещё раз.' });
+  }
+  tgLinkChat(rec.clientId, chatId);
+  log('telegram: chat linked');
+  tgSend(chatId, { text: 'Готово! Уведомления из «Вместе» будут приходить сюда. /stop — отключить.' });
+}
+
+let tgStarted = false;
+async function tgLoop() {
+  let backoff = 1000;
+  while (!tgAbort.signal.aborted) {
+    try {
+      if (!tgBot) {
+        const me = await tgCall('getMe');
+        if (!me.ok) throw new Error(`getMe: ${me.error_code} ${me.description}`);
+        tgBot = me.result.username;
+        const dw = await tgCall('deleteWebhook');
+        if (!dw.ok) warn('telegram deleteWebhook failed:', dw.description);
+        log(`telegram bot @${tgBot} started`);
+      }
+      const r = await tgCall('getUpdates', { offset: tgOffset, timeout: 50, allowed_updates: ['message'] }, 65000);
+      if (!r.ok) throw new Error(`getUpdates: ${r.error_code} ${r.description}`);
+      backoff = 1000;
+      for (const u of r.result || []) {
+        if (Number.isInteger(u.update_id) && u.update_id >= tgOffset) tgOffset = u.update_id + 1;
+        try { tgOnMessage(u.message); } catch (e) { warn('telegram update error:', e.message); }
+      }
+      if (r.result?.length) tgSaver.schedule();
+    } catch (e) {
+      if (tgAbort.signal.aborted) break;
+      warn(`telegram: ${e.message} (retry in ${backoff / 1000}s)`);
+      await sleep(backoff);
+      backoff = Math.min(backoff * 2, 60000);
+    }
+  }
+}
+function tgStart() {
+  if (!TG_TOKEN || tgStarted) return;
+  tgStarted = true;
+  tgLoop().catch((e) => warn('telegram loop crashed:', e.message));
+}
+
+async function handleTg(req, res, p, url) {
+  let b;
+  try { b = await readJson(req, 4096); } catch (e) { return bail(res, e.code === 'TIMEOUT' ? 408 : 400, 'bad_request'); }
+  // POST, чтобы deviceKey не попадал в адрес и логи nginx
+  if (p === '/api/tg/status') {
+    const clientId = cleanClientId(b?.clientId);
+    const ok = !!clientId && deviceOk(clientId, b?.deviceKey);
+    return sendJson(res, 200, { enabled: !!TG_TOKEN, bot: TG_TOKEN ? tgBot : null, linked: ok && !!tgLinks[clientId]?.length });
+  }
+  const clientId = cleanClientId(b?.clientId);
+  if (!clientId) return sendJson(res, 400, { error: 'bad_request' });
+  if (!deviceOk(clientId, b.deviceKey)) return sendJson(res, 403, { error: 'bad_device' });
+  if (p === '/api/tg/unlink') {
+    for (const chatId of [...(tgLinks[clientId] || [])]) tgUnlinkChat(chatId);
+    return sendJson(res, 200, { ok: true });
+  }
+  // /api/tg/link
+  if (!TG_TOKEN || !tgBot) return sendJson(res, 503, { error: 'tg_disabled' });
+  const now = Date.now();
+  for (const [t, v] of tgTokens) if (v.exp < now) tgTokens.delete(t);
+  if (tgTokens.size >= 1000) return sendJson(res, 429, { error: 'too_many' });
+  const token = crypto.randomBytes(24).toString('base64url');
+  tgTokens.set(token, { clientId, exp: now + 15 * 60 * 1000 });
+  sendJson(res, 200, { url: `https://t.me/${tgBot}?start=${token}` });
+}
+
+// ---------------------------------------------------------------- /open/r/<code> (мост Telegram → приложение)
+function handleOpen(req, res, code) {
+  const html = `<!doctype html>
+<html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="dark"><title>Вместе</title>
+<style>
+html,body{margin:0;background:#120b1f;color:#fff;font:16px/1.45 -apple-system,system-ui,sans-serif}
+main{min-height:100vh;box-sizing:border-box;padding:24px 20px;display:flex;flex-direction:column;justify-content:center;align-items:center;text-align:center;gap:16px}
+h1{margin:0;font-size:28px}
+.btn{display:block;width:100%;max-width:340px;box-sizing:border-box;padding:16px 20px;border-radius:14px;background:#ff6b8b;color:#fff;font-size:18px;font-weight:600;text-decoration:none}
+.alt{color:#ffb3c4;font-size:16px}
+.hint{max-width:340px;color:#b9aecf;font-size:14px;margin-top:8px}
+</style></head><body><main>
+<h1>Вместе</h1>
+<a class="btn" href="vmeste://r/${code}">Открыть в приложении</a>
+<a class="alt" href="/r/${code}">Открыть в браузере</a>
+<p class="hint">Если из Telegram не открывается — нажми ⋯ → «Открыть в Safari» или включи в настройках Telegram открытие ссылок во внешнем браузере</p>
+</main>
+<script>try{location.href='vmeste://r/${code}'}catch(e){}</script>
+</body></html>`;
+  res.writeHead(200, {
+    'Content-Type': 'text/html; charset=utf-8',
+    'Content-Length': Buffer.byteLength(html),
+    'Cache-Control': 'no-store',
+    'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'",
+    'X-Content-Type-Options': 'nosniff',
+  });
+  res.end(req.method === 'HEAD' ? undefined : html);
+}
+
+// ---------------------------------------------------------------- SideStore source (из GitHub Releases)
+const IPA_RE = /^Vmeste-(\d+\.\d+\.\d+)-(\d+)\.ipa$/;
+let ssVersions = [];
+let ssEtag = null;
+{
+  const c = readJsonFile(SIDESTORE_CACHE_FILE);
+  if (c && Array.isArray(c.versions)) { ssVersions = c.versions; ssEtag = typeof c.etag === 'string' ? c.etag : null; }
+}
+const ssSaver = makeSaver(SIDESTORE_CACHE_FILE, () => ({ version: 1, etag: ssEtag, versions: ssVersions }));
+const cmpVer = (a, b) => {
+  const x = a.version.split('.').map(Number), y = b.version.split('.').map(Number);
+  for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return y[i] - x[i];
+  return Number(b.buildVersion) - Number(a.buildVersion);
+};
+function parseReleases(list) {
+  const out = [], seen = new Set();
+  for (const r of Array.isArray(list) ? list : []) {
+    if (!r || r.draft || r.prerelease) continue;
+    for (const a of r.assets || []) {
+      const m = IPA_RE.exec(String(a?.name || ''));
+      if (!m || typeof a.browser_download_url !== 'string') continue;
+      const key = `${m[1]}-${m[2]}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({
+        version: m[1],
+        buildVersion: m[2],
+        date: r.published_at || null,
+        downloadURL: a.browser_download_url,
+        size: Number(a.size) || 0,
+        minOSVersion: '15.0',
+        localizedDescription: String(r.body || '').trim().slice(0, 500),
+      });
+      break;
+    }
+  }
+  return out.sort(cmpVer);
+}
+let ssWarnedAt = 0;
+async function refreshSidestore() {
+  try {
+    const headers = { Accept: 'application/vnd.github+json', 'User-Agent': 'vmeste-server' };
+    if (ssEtag && ssVersions.length) headers['If-None-Match'] = ssEtag;
+    const r = await fetch(`${GITHUB_API_BASE}/repos/${GITHUB_REPO}/releases?per_page=30`, { headers, signal: AbortSignal.timeout(20000) });
+    if (r.status === 304) return;
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    const versions = parseReleases(await r.json());
+    ssVersions = versions;
+    ssEtag = r.headers.get('etag') || null;
+    ssSaver.schedule();
+    log(`sidestore: ${versions.length} version(s)`);
+  } catch (e) {
+    if (Date.now() - ssWarnedAt > 3600 * 1000) { ssWarnedAt = Date.now(); warn('sidestore refresh failed:', e.message); }
+  }
+}
+const ssTimer = setInterval(refreshSidestore, 10 * 60 * 1000);
+ssTimer.unref();
+
+function sidestoreSource() {
+  const iconURL = `${PUBLIC_URL}/icons/icon-512.png`;
+  return {
+    name: 'Вместе',
+    identifier: 'bond.tps20.vmeste.source',
+    subtitle: 'Смотрим видео вместе',
+    iconURL,
+    website: PUBLIC_URL,
+    tintColor: '#ff6b8b',
+    apps: [{
+      name: 'Вместе',
+      bundleIdentifier: 'bond.tps20.vmeste',
+      developerName: 'Вместе',
+      subtitle: 'Совместный просмотр и чат',
+      localizedDescription: 'Смотрите видео вместе с близкими: синхронный плеер, чат, реакции и уведомления в Telegram. Видео можно загрузить с телефона или скачать по ссылке.',
+      iconURL,
+      tintColor: '#ff6b8b',
+      category: 'entertainment',
+      appPermissions: {
+        entitlements: [],
+        privacy: {
+          NSCameraUsageDescription: 'Чтобы снять видео и загрузить его для совместного просмотра',
+          NSMicrophoneUsageDescription: 'Чтобы записать звук при съёмке видео для совместного просмотра',
+          NSPhotoLibraryUsageDescription: 'Чтобы выбрать видео из галереи и загрузить его для совместного просмотра',
+        },
+      },
+      versions: ssVersions,
+    }],
+    news: [],
+  };
+}
+function sendPublicJson(req, res, obj) {
+  const body = JSON.stringify(obj);
+  res.writeHead(200, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(body),
+    'Cache-Control': 'public, max-age=300',
+  });
+  res.end(req.method === 'HEAD' ? undefined : body);
 }
 
 // ---------------------------------------------------------------- ws handlers
@@ -449,6 +836,7 @@ function onJoin(ws, m) {
   if (!room) return send(ws, { t: 'error', code: 'room_not_found', message: 'Комната не найдена' });
   const clientId = cleanClientId(m.clientId);
   if (!clientId) return send(ws, { t: 'error', code: 'bad_request', message: 'Нет clientId' });
+  if (!bindDevice(clientId, m.deviceKey)) return send(ws, { t: 'error', code: 'bad_device', message: 'Это устройство не совпадает с сохранённым для этого clientId' });
 
   let quiet = false;
   // тот же clientId уже подключён — закрываем старый сокет
@@ -1150,6 +1538,17 @@ const server = http.createServer(async (req, res) => {
       if (req.method === 'PUT') return await handleUploadChunk(req, res, m[1], url);
       if (req.method === 'GET') return handleUploadStatus(res, m[1]);
     }
+    if ((req.method === 'GET' || req.method === 'HEAD') && (m = /^\/open\/r\/([^/]+)$/.exec(p))) {
+      if (/^[a-hjkmnp-z2-9]{6}$/.test(m[1])) return handleOpen(req, res, m[1]);
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      return res.end('Not found');
+    }
+    if ((req.method === 'GET' || req.method === 'HEAD') && p === '/sidestore.json') return sendPublicJson(req, res, sidestoreSource());
+    if (req.method === 'GET' && p === '/api/app/ios') {
+      const v = ssVersions[0];
+      return sendJson(res, 200, v ? { version: v.version, build: Number(v.buildVersion), date: v.date, notes: v.localizedDescription, downloadURL: v.downloadURL } : { version: null });
+    }
+    if (req.method === 'POST' && (p === '/api/tg/status' || p === '/api/tg/link' || p === '/api/tg/unlink')) return await handleTg(req, res, p, url);
     return await handleStatic(req, res, p);
   } catch (e) {
     warn('http error:', e.stack || e.message);
@@ -1173,6 +1572,8 @@ server.on('upgrade', (req, socket, head) => {
 loadRooms();
 expireRooms();
 cleanup().catch((e) => warn('cleanup failed:', e.message));
+tgStart();
+refreshSidestore();
 server.listen(PORT, HOST, () => {
   log(`Вместе listening on http://${HOST}:${PORT} data=${DATA_DIR} public=${PUBLIC_DIR}`);
 });
@@ -1186,6 +1587,10 @@ function shutdown(sig) {
   clearInterval(cleanupTimer);
   flushSync();
   flushPush();
+  tgAbort.abort();
+  devicesSaver.flush();
+  tgSaver.flush();
+  ssSaver.flush();
   for (const c of children) { try { c.kill('SIGKILL'); } catch {} }
   for (const ws of wss.clients) { try { ws.close(1001, 'server shutdown'); } catch {} }
   server.close(() => process.exit(0));

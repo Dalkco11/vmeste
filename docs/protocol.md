@@ -30,6 +30,11 @@ vmeste/
 | `FFMPEG_WRAP` | пусто (→ `nice -n 15`) | префикс команды ffmpeg, в проде `systemd-run --scope -q -p CPUQuota=100% -p MemoryMax=700M nice -n 15` |
 | `YTDLP_BIN` | `yt-dlp` | путь к yt-dlp |
 | `YTDLP_COOKIES` | пусто | файл cookies для yt-dlp |
+| `PUBLIC_URL` | `https://vmeste.20tps.bond` | внешний адрес (кнопки в Telegram, источник SideStore) |
+| `TELEGRAM_BOT_TOKEN` | пусто | токен бота; без него Telegram отключён |
+| `TELEGRAM_API_BASE` | `https://api.telegram.org` | база Bot API (для тестов) |
+| `GITHUB_REPO` | `Dalkco11/vmeste` | репозиторий, из релизов которого строится `/sidestore.json` |
+| `GITHUB_API_BASE` | `https://api.github.com` | база GitHub API (для тестов) |
 
 ## HTTP
 
@@ -55,7 +60,7 @@ JSON-объекты с полем `t`. Время сервера — `Date.now()
 
 | t | поля | что делает сервер |
 |---|---|---|
-| `join` | `room, clientId, name, color` | добавляет участника (старый сокет с тем же `clientId` закрывается). Ответ `welcome` или `error room_not_found`. Остальным — `members`. |
+| `join` | `room, clientId, name, color, deviceKey?` | добавляет участника (старый сокет с тем же `clientId` закрывается). Ответ `welcome`, `error room_not_found` или `error bad_device` (см. «Секрет устройства»). Остальным — `members`. |
 | `ping` | `c` | `pong {c, s}` |
 | `chat` | `text` (≤ 2000), `replyTo?` (id сообщения) | сохраняет (последние 300), всем `chat` |
 | `react` | `msgId, emoji` | переключает реакцию этого `clientId` на сообщении, всем `msgReact` |
@@ -105,3 +110,44 @@ msg    = { id, kind: 'user'|'system', clientId?, name?, color?, text, ts,
 
 Очистка: раз в час и перед загрузкой — `media/` без ссылок из комнат старше 6 ч, любые старше 3 дней; `tmp/` старше 12 ч;
 комнаты без активности 30 дней.
+
+## Секрет устройства (`deviceKey`)
+
+`clientId` публичен (виден всем в `members`/`msg`), поэтому push и Telegram привязаны ещё и к секрету.
+Клиент генерирует `deviceKey` (64 hex, случайный, в localStorage) и шлёт его в WS `join` и в каждый
+вызов `/api/push/*` и `/api/tg/*`. Сервер хранит `clientId → sha256(deviceKey)` в `DATA_DIR/devices.json`
+(до 2000 записей, вытесняются давно не заходившие).
+
+- Первый `join` с ключом привязывает его. Другой ключ для того же `clientId` → `{t:'error', code:'bad_device'}`,
+  входа нет (клиент должен сгенерировать новый `clientId`).
+- `join` без ключа (старые PWA) работает, но push и Telegram такому клиенту недоступны.
+- `POST /api/push/subscribe|unsubscribe` требуют `{clientId, deviceKey}`; не совпало → `403 {error:'bad_device'}`.
+
+## Telegram-уведомления
+
+Бот на long polling (`getUpdates`, offset и привязки — в `DATA_DIR/tg.json`). Каждый `clientId`, который сейчас
+не смотрит комнату, получает и web push (если подписан), и Telegram (если привязан) — независимо.
+Триггеры те же: чат, реакция на своё сообщение, смена видео. Сообщение: `<b>{имя}</b>\n{текст}` + кнопка
+«Открыть» → `{PUBLIC_URL}/open/r/{code}`. Не чаще 1 сообщения в секунду на чат; 429 — ждём `retry_after` и
+повторяем один раз; 403 (бот заблокирован) — чат отвязывается.
+
+- `POST /api/tg/status {clientId, deviceKey}` → `{enabled, bot, linked}` (`linked` только при совпавшем ключе).
+- `POST /api/tg/link {clientId, deviceKey}` → `{url:'https://t.me/<bot>?start=<token>'}`; токен 32 символа
+  base64url, одноразовый, живёт 15 минут (в памяти). `503`, если бот не запущен.
+- `POST /api/tg/unlink {clientId, deviceKey}` → `{ok:true}`, отвязывает все чаты клиента.
+- Ошибка ключа → `403 {error:'bad_device'}`.
+- Команды бота: `/start <token>` — привязать чат (у клиента до 3 чатов, при переполнении вытесняется самый старый;
+  чат привязан к одному клиенту, повторная привязка переносит его); `/start` без/с плохим токеном — подсказка;
+  `/stop` — отвязать этот чат.
+
+## Мост для ссылок и обновления приложения
+
+- `GET /open/r/<code>` (`code` по алфавиту комнат, иначе 404) — маленькая страница: кнопка `vmeste://r/<code>`,
+  ссылка `/r/<code>`, одна автоматическая попытка открыть приложение. CSP без внешних ресурсов. Ссылка
+  никогда не берётся из query.
+- `GET /sidestore.json` — источник в формате AltStore. `versions[]` строятся из GitHub Releases `GITHUB_REPO`
+  (без draft и prerelease; ассет `Vmeste-<X.Y.Z>-<build>.ipa` → `version`, `buildVersion`; новые первыми).
+  Обновляется раз в 10 минут с ETag; последний удачный результат — в памяти и в `DATA_DIR/sidestore-cache.json`
+  (отдаётся после рестарта и при сбоях GitHub; если ни разу не получили — `versions: []`).
+  `Cache-Control: public, max-age=300`.
+- `GET /api/app/ios` → `{version, build, date, notes, downloadURL}` самой новой версии или `{version:null}`.
