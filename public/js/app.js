@@ -454,6 +454,12 @@ function renderTitle() {
   const src = room?.state?.source;
   const title = src ? (prettyTitle(src.title) || host.title || (src.kind === 'youtube' ? 'YouTube' : 'Видео')) : 'Ничего не выбрано';
   $('now-title').textContent = title;
+  // название поверх видео — видно вместе с кнопками (касание по видео), как в YouTube
+  const st = $('stage-title');
+  const was = st.textContent;
+  st.textContent = src ? title : '';
+  st.hidden = !src;
+  if (src && was !== title && typeof poke === 'function') poke(); // сменилось видео — на пару секунд показать
   document.title = src ? `${title} — Вместе` : 'Вместе';
   if ('mediaSession' in navigator && src) {
     try { navigator.mediaSession.metadata = new MediaMetadata({ title, artist: 'Вместе' }); } catch {}

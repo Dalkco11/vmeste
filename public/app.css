@@ -465,3 +465,15 @@ body.kb .composer { padding-bottom: 6px; padding-top: 6px; }
 
 .yt-app { padding: 0 12px 10px; display: flex; flex-direction: column; gap: 6px; }
 .yt-app-btn { background: #ff0033; border: 0; color: #fff; }
+
+/* название видео поверх картинки — под кнопками, прячется вместе с ними */
+.stage-title {
+  position: absolute; z-index: 4; left: calc(12px + var(--safe-l)); right: calc(12px + var(--safe-r));
+  top: calc(52px + var(--safe-t)); pointer-events: none;
+  font-weight: 700; font-size: 15px; line-height: 1.3; color: #fff; text-shadow: 0 1px 3px rgba(0,0,0,.9);
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+  transition: opacity .25s;
+}
+.stage.idle .stage-title { opacity: 0; }
+body.native-pip .stage-title { display: none; }
+@media (min-width: 900px) { .stage-title { font-size: 18px; } }
