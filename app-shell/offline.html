@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Вместе</title>
+<style>
+  html,body{margin:0;height:100%;background:#120b1f;color:#fff;font-family:-apple-system,system-ui,sans-serif}
+  body{display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:24px;box-sizing:border-box}
+  h1{font-size:22px;margin:0 0 20px}
+  button{font:inherit;font-size:17px;color:#fff;background:#6d3df0;border:0;border-radius:12px;padding:12px 28px}
+</style>
+</head>
+<body>
+<h1>Нет связи с сервером</h1>
+<button id="retry" type="button">Повторить</button>
+<script>
+  var URL_ = 'https://vmeste.20tps.bond/';
+  function retry(){ location.href = URL_; }
+  document.getElementById('retry').addEventListener('click', retry);
+  setInterval(retry, 10000);
+</script>
+</body>
+</html>

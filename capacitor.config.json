@@ -1,0 +1,10 @@
+{
+  "appId": "bond.tps20.vmeste",
+  "appName": "Вместе",
+  "webDir": "app-shell",
+  "backgroundColor": "#120b1f",
+  "server": {
+    "url": "https://vmeste.20tps.bond",
+    "errorPath": "offline.html"
+  }
+}

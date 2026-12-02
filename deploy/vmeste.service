@@ -1,0 +1,35 @@
+[Unit]
+Description=Vmeste - watch together (PWA + WebSocket)
+After=network.target
+
+[Service]
+Type=simple
+User=vmeste
+Group=vmeste
+WorkingDirectory=/opt/vmeste
+ExecStart=/usr/bin/node /opt/vmeste/server/index.js
+Environment=NODE_ENV=production
+Environment=HOST=127.0.0.1
+Environment=PORT=3077
+Environment=DATA_DIR=/opt/vmeste/data
+Environment=PUBLIC_DIR=/opt/vmeste/public
+Environment=YTDLP_BIN=/usr/local/bin/yt-dlp
+Environment=YTDLP_JS_RUNTIME=node:/opt/node24/bin/node
+Environment=MAX_UPLOAD_GB=4
+Environment=MEDIA_CAP_GB=8
+Environment=XDG_CACHE_HOME=/opt/vmeste/data/.cache
+EnvironmentFile=-/opt/vmeste/env
+Restart=always
+RestartSec=3
+# сервер общий: ffmpeg/yt-dlp не должны отъедать ресурсы у других сайтов
+CPUQuota=120%
+MemoryMax=1200M
+Nice=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/vmeste/data
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
