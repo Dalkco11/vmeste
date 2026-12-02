@@ -1130,7 +1130,18 @@ $('composer').onsubmit = (e) => {
   if (!send({ t: 'chat', text, replyTo: replyTo || undefined })) return toast('Нет связи, пробую переподключиться…');
   input.value = '';
   setReply(null);
+  if (keepTyping) input.focus(); // клавиатура остаётся открытой, можно писать дальше
+  keepTyping = false;
 };
+
+// Нажатие «отправить» не должно забирать фокус у поля — иначе Android/iOS закрывают клавиатуру
+let keepTyping = false;
+const sendBtn = $('composer').querySelector('.send');
+for (const ev of ['pointerdown', 'mousedown']) {
+  sendBtn.addEventListener(ev, (e) => {
+    if (document.activeElement === $('msg-input')) { keepTyping = true; e.preventDefault(); }
+  });
+}
 
 /* смайлы */
 const panel = $('emoji-panel');
