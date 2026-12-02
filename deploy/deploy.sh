@@ -41,6 +41,7 @@ table inet vmeste_egress {
     type filter hook output priority 0; policy accept;
     meta skuid $VUID ct state new udp dport 53 accept
     meta skuid $VUID ct state new tcp dport 53 accept
+    meta skuid $VUID ct state new ip daddr 127.0.0.1 tcp dport 8081 accept
     meta skuid $VUID ct state new ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4 } reject
     meta skuid $VUID ct state new ip6 daddr { ::1/128, fc00::/7, fe80::/10 } reject
   }
@@ -70,6 +71,14 @@ if [ ! -f env ]; then
 fi
 
 cp deploy/vmeste.service /etc/systemd/system/vmeste.service
+mkdir -p data/tgapi data/tgapi-tmp && chown vmeste:vmeste data/tgapi data/tgapi-tmp
+# локальный Bot API (видео до 2 ГБ) — только если заведены ключи /etc/vmeste-tgapi.env
+if [ -f /etc/vmeste-tgapi.env ]; then
+  cp deploy/vmeste-tgapi.service /etc/systemd/system/vmeste-tgapi.service
+  systemctl daemon-reload
+  systemctl enable --now vmeste-tgapi >/dev/null 2>&1
+  systemctl restart vmeste-tgapi
+fi
 systemctl daemon-reload
 systemctl enable --now vmeste
 systemctl restart vmeste

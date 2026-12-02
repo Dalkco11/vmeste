@@ -1,0 +1,26 @@
+[Unit]
+Description=Vmeste - local Telegram Bot API server (files up to 2 GB)
+After=network.target
+Before=vmeste.service
+
+[Service]
+Type=simple
+User=vmeste
+Group=vmeste
+# TELEGRAM_API_ID / TELEGRAM_API_HASH
+EnvironmentFile=/etc/vmeste-tgapi.env
+ExecStart=/usr/local/bin/telegram-bot-api --local --http-ip-address=127.0.0.1 --http-port=8081 \
+  --dir=/opt/vmeste/data/tgapi --temp-dir=/opt/vmeste/data/tgapi-tmp \
+  --log=/opt/vmeste/data/tgapi/server.log --log-max-file-size=20000000 --verbosity=1
+Restart=always
+RestartSec=5
+MemoryMax=600M
+CPUQuota=80%
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/vmeste/data
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
