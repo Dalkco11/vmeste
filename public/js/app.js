@@ -144,6 +144,7 @@ function fitViewport() {
 window.visualViewport?.addEventListener('resize', fitViewport);
 window.visualViewport?.addEventListener('scroll', () => { if (window.scrollY) window.scrollTo(0, 0); });
 window.addEventListener('resize', fitViewport);
+screen.orientation?.addEventListener?.('change', fitViewport);
 
 /* ---------------- главный экран ---------------- */
 function recents() { return store('vmeste.recent') || []; }
@@ -722,9 +723,18 @@ $('btn-bell').onclick = async () => {
 
 /* ---------------- полноэкранный режим ---------------- */
 let fsManual = false;
+// Поворот определяем по экрану, а не по окну: открытая клавиатура делает окно «широким»,
+// и раньше это включало полноэкранный режим, прятало поле ввода и закрывало клавиатуру.
+function isLandscapePhone() {
+  const type = screen.orientation?.type;
+  const landscape = type ? type.startsWith('landscape') : Math.abs(window.orientation || 0) === 90;
+  return landscape && Math.min(screen.width, screen.height) < 500;
+}
+
 function updateImmersive() {
-  const landscapePhone = innerWidth > innerHeight && innerHeight < 500;
-  const on = !!room && (fsManual || landscapePhone);
+  const typing = document.activeElement?.matches?.('input, textarea');
+  if (typing && !fsManual && !document.body.classList.contains('immersive')) return;
+  const on = !!room && (fsManual || isLandscapePhone());
   document.body.classList.toggle('immersive', on);
   if (!on) document.body.classList.remove('chat-open');
 }

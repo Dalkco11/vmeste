@@ -25,7 +25,6 @@ export function expectedPosition(state, serverNow) {
   return Math.max(0, p);
 }
 
-const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 
 /**
  * Держит локальный плеер в позиции, которую диктует состояние комнаты.
@@ -143,9 +142,10 @@ export class Syncer {
       h.seek(exp + (h.kind === 'youtube' ? 0.6 : 0.2));
       return;
     }
+    // ступенчато и с гистерезисом: частые мелкие смены скорости дают заметные рывки
     if (h.canRate) {
-      if (Math.abs(diff) > 0.3) h.setRate(clamp(1 - diff * 0.08, 0.9, 1.1));
-      else if (Math.abs(diff) < 0.08) h.setRate(1);
+      if (Math.abs(diff) > 0.4) h.setRate(diff > 0 ? 0.95 : 1.05);
+      else if (Math.abs(diff) < 0.1) h.setRate(1);
     }
   }
 }

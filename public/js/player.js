@@ -26,7 +26,8 @@ function loadHls() {
 }
 
 export class HtmlPlayer extends Emitter {
-  canRate = true;
+  // Safari на iOS подвисает на каждом изменении playbackRate — там выравниваем только перемоткой
+  canRate = !isIOS;
 
   constructor(video) {
     super();
