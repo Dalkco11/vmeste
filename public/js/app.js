@@ -239,7 +239,8 @@ async function route() {
 const clock = new Clock();
 const host = new PlayerHost({ video: $('video'), ytHost: $('yt-host') });
 const videoEl = $('video');
-const inPip = () => !!document.pictureInPictureElement || videoEl.webkitPresentationMode === 'picture-in-picture';
+let nativePip = false; // Android: всё приложение в окне «картинка в картинке»
+const inPip = () => nativePip || !!document.pictureInPictureElement || videoEl.webkitPresentationMode === 'picture-in-picture';
 const syncer = new Syncer(host, clock, { onNeedGesture: renderGesture, inPip });
 
 let ws = null;
@@ -407,7 +408,7 @@ let loadedBuild = null;
 let reloadPending = false;
 function maybeReload() {
   if (!reloadPending) return;
-  const busy = room?.state?.playing
+  const busy = room?.state?.playing || inPip()
     || [...localUploads.values()].some((u) => u.state === 'active')
     || $('msg-input').value.trim()
     || document.activeElement?.matches?.('input, textarea');
@@ -489,7 +490,7 @@ host.on('state', () => { renderControls(); renderSpinner(); checkEnded(); syncAu
 let autoPipOn = false;
 function syncAutoPip() {
   const Pip = platform === 'android' ? window.Capacitor?.Plugins?.Pip : null;
-  if (!Pip?.setAutoEnter) return;
+  if (!Pip?.setAutoEnter || autoPipSuppressed) return;
   const on = host.kind === 'html' && !host.paused && !!room?.state?.playing;
   if (on === autoPipOn) return;
   autoPipOn = on;
@@ -634,9 +635,12 @@ if ('mediaSession' in navigator) {
 }
 
 /* ---------------- мини-плеер (картинка в картинке) ---------------- */
-const pipSupported = document.pictureInPictureEnabled || typeof videoEl.webkitSetPresentationMode === 'function';
+const NativePip = platform === 'android' ? window.Capacitor?.Plugins?.Pip : null;
+const pipSupported = !!NativePip || document.pictureInPictureEnabled || typeof videoEl.webkitSetPresentationMode === 'function';
+const videoAspect = () => (videoEl.videoWidth && videoEl.videoHeight ? videoEl.videoWidth / videoEl.videoHeight : 16 / 9);
 
 function enterPip() {
+  if (NativePip?.enter) return NativePip.enter({ aspectRatio: videoAspect() });
   if (videoEl.requestPictureInPicture && document.pictureInPictureEnabled) return videoEl.requestPictureInPicture();
   if (videoEl.webkitSetPresentationMode) { videoEl.webkitSetPresentationMode('picture-in-picture'); return Promise.resolve(); }
   return Promise.reject(new Error('PiP не поддерживается'));
@@ -656,6 +660,28 @@ host.on('loading', renderPipButton);
 $('btn-pip').onclick = () => {
   (inPip() ? exitPip() : enterPip()).catch((e) => toast(e.message || 'Мини-плеер недоступен'));
 };
+
+if (NativePip?.addListener) {
+  NativePip.addListener('pipChange', ({ active, stopped }) => {
+    nativePip = !!active;
+    document.body.classList.toggle('native-pip', nativePip);
+    // окошко закрыли — глушим видео только у себя; вернётся в приложение — синхронизатор догонит комнату
+    if (stopped && !host.paused) host.pause();
+    fitViewport();
+  });
+}
+
+// Выбор файла / внешняя ссылка уводят из приложения — в этот момент мини-плеер не нужен
+let autoPipSuppressed = false;
+function suppressAutoPip() {
+  if (!NativePip?.setAutoEnter) return;
+  autoPipSuppressed = true;
+  autoPipOn = false;
+  NativePip.setAutoEnter({ enabled: false }).catch(() => {});
+}
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && autoPipSuppressed) { autoPipSuppressed = false; syncAutoPip(); }
+});
 
 // Пауза/плей из окошка мини-плеера — это действие человека, его надо разослать.
 host.on('external', (ev) => {
@@ -712,6 +738,7 @@ async function syncPushSubscription() {
 
 // Адреса вне нашего сервера: в приложении Capacitor сам откроет их во внешнем приложении.
 function openExternal(url) {
+  suppressAutoPip();
   if (native) location.href = url;
   else if (!window.open(url, '_blank')) location.href = url;
 }
@@ -1139,6 +1166,7 @@ $('btn-tg-send').onclick = async () => {
   }
 };
 
+$('file-input').addEventListener('click', suppressAutoPip);
 $('file-input').onchange = (e) => {
   const file = e.target.files[0];
   e.target.value = '';
@@ -1363,6 +1391,7 @@ async function checkAppUpdate() {
 $('app-banner-update').onclick = () => {
   if (platform === 'android') {
     // APK скачивает и ставит системный браузер/установщик, не WebView
+    suppressAutoPip();
     const url = latestApp?.url || 'https://vmeste.20tps.bond/dl/android/latest.apk';
     const launcher = window.Capacitor?.Plugins?.AppLauncher;
     if (launcher?.openUrl) launcher.openUrl({ url }).catch(() => { location.href = url; });

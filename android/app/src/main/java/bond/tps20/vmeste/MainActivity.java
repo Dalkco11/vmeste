@@ -1,6 +1,12 @@
 package bond.tps20.vmeste;
 
 import android.app.PictureInPictureParams;
+import android.content.ActivityNotFoundException;
+import android.content.Intent;
+import android.content.res.Configuration;
+import android.net.Uri;
+import androidx.lifecycle.Lifecycle;
+import com.getcapacitor.PluginHandle;
 import android.os.Build;
 import android.os.Bundle;
 import android.view.View;
@@ -20,6 +26,7 @@ public class MainActivity extends BridgeActivity {
     private View customView;
     private WebChromeClient.CustomViewCallback customViewCallback;
     private OnBackPressedCallback exitFullscreenOnBack;
+    private boolean wasPip = false;
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
@@ -43,6 +50,14 @@ public class MainActivity extends BridgeActivity {
         super.load();
         Bridge bridge = getBridge();
         if (bridge == null) return;
+        // Any download (e.g. location.href = '/dl/android/x.apk') goes to the system.
+        bridge.getWebView().setDownloadListener((url, userAgent, contentDisposition, mimeType, contentLength) -> {
+            try {
+                startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            } catch (ActivityNotFoundException | SecurityException ignored) {
+                // no handler for this URL
+            }
+        });
         bridge.getWebView().setWebChromeClient(new BridgeWebChromeClient(bridge) {
             @Override
             public void onShowCustomView(View view, CustomViewCallback callback) {
@@ -98,7 +113,8 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onUserLeaveHint() {
         super.onUserLeaveHint();
-        if (PipPlugin.isEnabled() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !isInPictureInPictureMode()) {
+        // API 31+: setAutoEnterEnabled does it; entering manually as well would duplicate the transition.
+        if (PipPlugin.isEnabled() && Build.VERSION.SDK_INT < Build.VERSION_CODES.S && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !isInPictureInPictureMode()) {
             try {
                 PictureInPictureParams params = PipPlugin.paramsBuilder().build();
                 enterPictureInPictureMode(params);
@@ -106,6 +122,34 @@ public class MainActivity extends BridgeActivity {
                 // PiP unavailable (disabled by user or unsupported)
             }
         }
+    }
+
+    @Override
+    public void onPictureInPictureModeChanged(boolean isInPip, Configuration newConfig) {
+        super.onPictureInPictureModeChanged(isInPip, newConfig);
+        PipPlugin plugin = pipPlugin();
+        if (isInPip) {
+            wasPip = true;
+            keepWebViewRunningInPip();
+            if (plugin != null) plugin.notifyPip(true, false);
+        } else {
+            // Closed window: the activity is (or is about to be) stopped, not resumed.
+            boolean stopped = !getLifecycle().getCurrentState().isAtLeast(Lifecycle.State.STARTED);
+            if (stopped) wasPip = false;
+            if (plugin != null) plugin.notifyPip(false, stopped);
+        }
+    }
+
+    @Override
+    public void onResume() {
+        super.onResume();
+        wasPip = false;
+    }
+
+    private PipPlugin pipPlugin() {
+        if (getBridge() == null) return null;
+        PluginHandle h = getBridge().getPlugin("Pip");
+        return h == null ? null : (PipPlugin) h.getInstance();
     }
 
     @Override
@@ -117,6 +161,12 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onStop() {
         super.onStop();
+        if (wasPip && !isInPictureInPictureMode()) {
+            // PiP window closed with the X: tell JS to pause (nothing to do natively).
+            wasPip = false;
+            PipPlugin plugin = pipPlugin();
+            if (plugin != null) plugin.notifyPip(false, true);
+        }
         keepWebViewRunningInPip();
     }
 

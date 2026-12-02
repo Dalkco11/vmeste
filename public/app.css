@@ -338,3 +338,11 @@ body.immersive .progress-strip {
   .chat { grid-column: 2; grid-row: 4; }
   .composer { grid-column: 2; grid-row: 5; }
 }
+
+/* Android: приложение в окне «картинка в картинке» — показываем только видео */
+body.native-pip .room-head, body.native-pip .toolbar, body.native-pip .chat, body.native-pip .composer,
+body.native-pip .chat-toggle, body.native-pip .controls, body.native-pip .stage-clear,
+body.native-pip #progress-strip, body.native-pip .emoji-panel, body.native-pip .reply-bar,
+body.native-pip .toasts, body.native-pip .sync-badge { display: none !important; }
+body.native-pip #room { padding: 0; background: #000; }
+body.native-pip .stage { position: fixed; inset: 0; max-height: none; height: 100vh; aspect-ratio: auto; z-index: 1; }

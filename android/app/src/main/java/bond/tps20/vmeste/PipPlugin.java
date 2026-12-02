@@ -35,14 +35,56 @@ public class PipPlugin extends Plugin {
         return b;
     }
 
+    private static volatile boolean active = false;
+
+    /** Called by MainActivity on PiP mode changes; stopped=true when the PiP window was closed. */
+    public void notifyPip(boolean isActive, boolean stopped) {
+        active = isActive;
+        JSObject data = new JSObject();
+        data.put("active", isActive);
+        data.put("stopped", stopped);
+        notifyListeners("pipChange", data);
+    }
+
     @PluginMethod
-    public void setAutoEnter(PluginCall call) {
-        enabled = Boolean.TRUE.equals(call.getBoolean("enabled", false));
+    public void enter(PluginCall call) {
+        updateRatio(call);
+        Activity activity = getActivity();
+        if (activity == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            call.reject("PiP is not supported");
+            return;
+        }
+        activity.runOnUiThread(() -> {
+            try {
+                boolean ok = activity.enterPictureInPictureMode(paramsBuilder().build());
+                JSObject res = new JSObject();
+                res.put("active", ok);
+                call.resolve(res);
+            } catch (RuntimeException e) {
+                call.reject("PiP failed: " + e.getMessage());
+            }
+        });
+    }
+
+    @PluginMethod
+    public void isActive(PluginCall call) {
+        JSObject res = new JSObject();
+        res.put("active", active);
+        call.resolve(res);
+    }
+
+    private void updateRatio(PluginCall call) {
         Double r = call.getDouble("aspectRatio");
         if (r != null && r > 0) {
             double c = Math.max(MIN_RATIO, Math.min(MAX_RATIO, r));
             ratio = new Rational((int) Math.round(c * 10000), 10000);
         }
+    }
+
+    @PluginMethod
+    public void setAutoEnter(PluginCall call) {
+        enabled = Boolean.TRUE.equals(call.getBoolean("enabled", false));
+        updateRatio(call);
         Activity activity = getActivity();
         if (activity != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             activity.runOnUiThread(() -> {

@@ -17,6 +17,8 @@ jobs:
   build:
     runs-on: macos-26
     timeout-minutes: 40
+    outputs:
+      ipa: ${{ steps.ipa.outputs.ipa }}
     steps:
       - uses: actions/checkout@v4
 
@@ -62,6 +64,7 @@ jobs:
             MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$BUILD"
 
       - name: Package .ipa
+        id: ipa
         run: |
           mkdir -p "$RUNNER_TEMP/ipa/Payload"
           cp -R "$RUNNER_TEMP/App.xcarchive/Products/Applications/App.app" "$RUNNER_TEMP/ipa/Payload/"
@@ -74,6 +77,7 @@ jobs:
           IPA="Vmeste-$VERSION-$BUILD.ipa"
           (cd "$RUNNER_TEMP/ipa" && zip -qry "$GITHUB_WORKSPACE/$IPA" Payload)
           echo "IPA=$IPA" >> "$GITHUB_ENV"
+          echo "ipa=$IPA" >> "$GITHUB_OUTPUT"
           PLIST="$RUNNER_TEMP/ipa/Payload/App.app/Info.plist"
           pb() { /usr/libexec/PlistBuddy -c "Print :$1" "$PLIST"; }
           echo "CFBundleShortVersionString=$(pb CFBundleShortVersionString)"
@@ -83,19 +87,30 @@ jobs:
           [ "$(pb CFBundleShortVersionString)" = "$VERSION" ] || { echo "version mismatch"; exit 1; }
           [ "$(pb CFBundleVersion)" = "$BUILD" ] || { echo "build mismatch"; exit 1; }
 
-      - name: Upload artifact (manual run)
-        if: github.ref_type != 'tag'
+      - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: ${{ env.IPA }}
           path: ${{ env.IPA }}
           retention-days: 7
 
-      - name: GitHub Release (tag)
-        if: github.ref_type == 'tag'
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    concurrency:
+      group: release-${{ github.ref_name }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build.outputs.ipa }}
+
+      - name: GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: ${{ env.IPA }}
+          files: ${{ needs.build.outputs.ipa }}
+          fail_on_unmatched_files: true
           generate_release_notes: true
           draft: false
           prerelease: false

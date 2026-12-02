@@ -17,6 +17,8 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 40
+    outputs:
+      apk: ${{ steps.pack.outputs.apk }}
     steps:
       - uses: actions/checkout@v4
 
@@ -44,13 +46,26 @@ jobs:
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
           echo "BUILD=${{ github.run_number }}" >> "$GITHUB_ENV"
 
+      - name: Check build number is newer than the published one
+        run: |
+          LATEST=$(curl -fsS --max-time 20 https://vmeste.20tps.bond/api/app/android | jq -r '.build // empty' || true)
+          echo "published build: ${LATEST:-none}, this build: $BUILD"
+          if [ -n "$LATEST" ] && [ "$LATEST" -ge "$BUILD" ]; then
+            echo "build $BUILD is not newer than published $LATEST (downgrade protection)"; exit 1
+          fi
+
       - name: Decode keystore
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
         run: |
           [ -n "$KEYSTORE_B64" ] || { echo "secret ANDROID_KEYSTORE_B64 is not set"; exit 1; }
           echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.p12"
           echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/release.p12" >> "$GITHUB_ENV"
+          keytool -list -storetype pkcs12 -keystore "$RUNNER_TEMP/release.p12" \
+            -storepass:env ANDROID_KEYSTORE_PASSWORD -alias "$ANDROID_KEY_ALIAS" > /dev/null \
+            || { echo "keystore sanity check failed (bad file, password or alias)"; exit 1; }
 
       - name: Assemble release APK (signed)
         working-directory: android
@@ -63,6 +78,7 @@ jobs:
             -PappVersionName="$VERSION" -PappVersionCode="$BUILD"
 
       - name: Verify and rename APK
+        id: pack
         run: |
           BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
           SRC=$(ls android/app/build/outputs/apk/release/*.apk | head -n 1)
@@ -75,20 +91,31 @@ jobs:
           APK="Vmeste-$VERSION-$BUILD.apk"
           mv "$SRC" "$APK"
           echo "APK=$APK" >> "$GITHUB_ENV"
+          echo "apk=$APK" >> "$GITHUB_OUTPUT"
 
-      - name: Upload artifact (manual run)
-        if: github.ref_type != 'tag'
+      - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: ${{ env.APK }}
           path: ${{ env.APK }}
           retention-days: 7
 
-      - name: GitHub Release (tag)
-        if: github.ref_type == 'tag'
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    concurrency:
+      group: release-${{ github.ref_name }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build.outputs.apk }}
+
+      - name: GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: ${{ env.APK }}
+          files: ${{ needs.build.outputs.apk }}
           fail_on_unmatched_files: true
           generate_release_notes: true
           draft: false
